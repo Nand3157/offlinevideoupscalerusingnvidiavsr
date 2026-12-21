@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "Desktop file dialogs and window interaction",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:default"]
+}

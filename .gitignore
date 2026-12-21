@@ -8,3 +8,11 @@ installer-output/
 VSR-Studio-Setup.exe
 VSR-Studio-Setup-*.exe
 *.spec
+rust-desktop/node_modules/
+rust-desktop/dist/
+rust-desktop/src-tauri/target/
+rust-desktop/src-tauri/gen/
+rust-desktop/src-tauri/icons/android/
+rust-desktop/src-tauri/icons/ios/
+VSR-Studio-Rust-2.0.*.exe
+VSR-Studio-Rust-2.0.*.zip

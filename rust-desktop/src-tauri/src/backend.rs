@@ -1,0 +1,417 @@
+use std::{
+    env, fs, io::{Read, Write}, path::{Path, PathBuf}, process::{Child, Command, Stdio},
+    sync::{atomic::{AtomicBool, Ordering}, Mutex}, thread, time::Duration,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Emitter, Manager, State};
+use walkdir::WalkDir;
+
+type Result<T> = std::result::Result<T, String>;
+fn err(e: impl std::fmt::Display) -> String { e.to_string() }
+fn quiet(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)] {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd
+}
+
+#[derive(Default)]
+pub struct Runtime {
+    child: Mutex<Option<Child>>,
+    cancelled: AtomicBool,
+    download_cancel: AtomicBool,
+    downloading: AtomicBool,
+    closing: AtomicBool,
+}
+pub fn on_close(app: &AppHandle, api: &tauri::CloseRequestApi) {
+    let state = app.state::<Runtime>();
+    let mut child = state.child.lock().unwrap();
+    let downloading = state.downloading.load(Ordering::SeqCst);
+    if child.is_some() || downloading {
+        api.prevent_close();
+        state.closing.store(true, Ordering::SeqCst);
+        state.download_cancel.store(true, Ordering::SeqCst);
+        state.cancelled.store(true, Ordering::SeqCst);
+        if let Some(p) = child.as_mut() { let _ = p.kill(); }
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tools { pub nvencc: String, pub ffmpeg: String, pub ffprobe: String }
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Options {
+    pub width: u32, pub height: u32, pub algorithm: String, pub quality: u32,
+    pub strength: f64, pub codec: String, pub cq: f64, pub maxrate: u32,
+    pub audio: String, pub preserve: bool, pub preview: bool, pub start: f64, pub length: f64,
+}
+
+fn local_root() -> PathBuf {
+    PathBuf::from(env::var_os("LOCALAPPDATA").unwrap_or_default()).join("VSR Studio")
+}
+fn find_tool(name: &str) -> String {
+    let mut dirs = vec![local_root().join("tools")];
+    if let Ok(exe) = env::current_exe() {
+        if let Some(p) = exe.parent() { dirs.push(p.to_path_buf()); dirs.push(p.join("tools")); }
+    }
+    if let Some(path) = env::var_os("PATH") { dirs.extend(env::split_paths(&path)); }
+    dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+}
+fn config_file() -> PathBuf { local_root().join("tools.json") }
+
+#[tauri::command]
+pub fn load_tools() -> Tools {
+    if let Ok(bytes) = fs::read(config_file()) {
+        if let Ok(t) = serde_json::from_slice(&bytes) { return t; }
+    }
+    Tools { nvencc: find_tool("NVEncC64.exe"), ffmpeg: find_tool("ffmpeg.exe"), ffprobe: find_tool("ffprobe.exe") }
+}
+#[tauri::command]
+pub fn save_tools(tools: Tools) -> Result<()> {
+    fs::create_dir_all(local_root()).map_err(err)?;
+    fs::write(config_file(), serde_json::to_vec_pretty(&tools).map_err(err)?).map_err(err)
+}
+fn output(exe: &str, args: &[&str]) -> Result<std::process::Output> {
+    quiet(&mut Command::new(exe)).args(args).output().map_err(err)
+}
+#[tauri::command]
+pub async fn check_tools(tools: Tools) -> Result<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut lines = Vec::new();
+        if Path::new(&tools.nvencc).is_file() {
+            for flag in ["--version", "--check-device", "--check-hw"] {
+                match output(&tools.nvencc, &[flag]) {
+                    Ok(p) => lines.push(format!("{flag}\n{}{}", String::from_utf8_lossy(&p.stdout), String::from_utf8_lossy(&p.stderr))),
+                    Err(e) => lines.push(format!("{flag}: {e}")),
+                }
+            }
+            let folder = Path::new(&tools.nvencc).parent().unwrap_or(Path::new("."));
+            for dll in ["NVEncNVSDKNGX.dll", "nvngx_vsr.dll"] {
+                let found = WalkDir::new(folder).max_depth(4).into_iter().filter_map(|e| e.ok())
+                    .any(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(dll));
+                lines.push(format!("{dll}: {}", if found { "found" } else { "not found near NVEncC" }));
+            }
+        } else { lines.push("Configure or download NVEncC first.".into()); }
+        match output("nvidia-smi", &["--query-gpu=name,driver_version", "--format=csv,noheader"]) {
+            Ok(p) => lines.push(format!("GPU / driver\n{}", String::from_utf8_lossy(&p.stdout))),
+            Err(_) => lines.push("nvidia-smi unavailable. Check your NVIDIA driver.".into()),
+        }
+        lines.push("Test a short preview to confirm VSR initialization.".into());
+        Ok(lines.join("\n\n"))
+    }).await.map_err(err)?
+}
+
+#[tauri::command]
+pub async fn scan_folder(folder: String) -> Result<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if !Path::new(&folder).is_dir() { return Err("Folder not found".into()); }
+        Ok(WalkDir::new(folder).follow_links(false).into_iter().filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file() && is_video(e.path()))
+            .map(|e| e.path().to_string_lossy().into_owned()).collect())
+    }).await.map_err(err)?
+}
+fn is_video(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).map(|e| ["mp4","mkv","mov","webm"].contains(&e.to_ascii_lowercase().as_str())).unwrap_or(false)
+}
+#[tauri::command]
+pub async fn probe_video(exe: String, source: String) -> Result<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = output(&exe, &["-v","error","-show_streams","-show_format","-of","json",&source])?;
+        if !p.status.success() { return Err(String::from_utf8_lossy(&p.stderr).into_owned()); }
+        serde_json::from_slice(&p.stdout).map_err(err)
+    }).await.map_err(err)?
+}
+
+fn args(source: &str, target: &str, o: &Options) -> Result<Vec<String>> {
+    if !(2..=16384).contains(&o.width) || !(2..=16384).contains(&o.height) || o.width % 2 != 0 || o.height % 2 != 0 {
+        return Err("Dimensions must be even and between 2 and 16384.".into());
+    }
+    if !["ngx-vsr","lanczos","npp_linear"].contains(&o.algorithm.as_str()) ||
+        !["hevc","av1"].contains(&o.codec.as_str()) || !(1..=4).contains(&o.quality) ||
+        !(0.0..=1.0).contains(&o.strength) || !(1.0..=51.0).contains(&o.cq) {
+        return Err("Invalid video settings.".into());
+    }
+    let resize = if o.algorithm == "ngx-vsr" {
+        format!("algo=ngx-vsr,vsr-quality={},vsr-strength={}", o.quality, o.strength)
+    } else { format!("algo={}", o.algorithm) };
+    let mut a = vec!["--avsw".into(),"-i".into(),source.into(),"--output-res".into(),
+        format!("{}x{}",o.width,o.height),"--vpp-resize".into(),resize,"-c".into(),o.codec.clone()];
+    if o.codec == "hevc" { a.extend(["--profile".into(),"main10".into()]); }
+    a.extend(["--output-depth".into(),"10".into(),"--vbr".into(),"0".into(),"--vbr-quality".into(),o.cq.to_string()]);
+    if o.maxrate > 0 { a.extend(["--max-bitrate".into(),o.maxrate.to_string()]); }
+    if o.audio == "copy" { a.push("--audio-copy".into()); }
+    else { a.extend(["--audio-codec".into(),"aac".into()]); }
+    if o.preserve { a.extend(["--colorprim","auto","--transfer","auto","--colormatrix","auto","--max-cll","copy","--master-display","copy"].map(String::from)); }
+    if o.preview {
+        if !o.start.is_finite() || !o.length.is_finite() || o.start < 0.0 || o.length <= 0.0 { return Err("Invalid preview range.".into()); }
+        a.extend(["--seek".into(),o.start.to_string(),"--seekto".into(),(o.start+o.length).to_string()]);
+    }
+    a.extend(["-o".into(),target.into()]);
+    Ok(a)
+}
+fn quote(s: &str) -> String {
+    if !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c == '"') { return s.into(); }
+    let mut out = String::from("\"");
+    let mut slashes = 0;
+    for c in s.chars() {
+        if c == '\\' { slashes += 1; continue; }
+        if c == '"' { out.push_str(&"\\".repeat(slashes*2+1)); }
+        else { out.push_str(&"\\".repeat(slashes)); }
+        slashes = 0; out.push(c);
+    }
+    out.push_str(&"\\".repeat(slashes*2)); out.push('"'); out
+}
+#[tauri::command]
+pub fn build_command(exe: String, source: String, target: String, options: Options) -> Result<String> {
+    let mut a = vec![exe]; a.extend(args(&source, &target, &options)?);
+    Ok(a.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" "))
+}
+fn validate_target(target: &Path) -> Result<()> {
+    if target.exists() { return Err("Output already exists. Choose a new filename.".into()); }
+    if !target.extension().and_then(|x| x.to_str()).map(|x| ["mkv","mp4"].contains(&x.to_ascii_lowercase().as_str())).unwrap_or(false) {
+        return Err("Output must be MKV or MP4.".into());
+    }
+    if !target.parent().map(|p| p.is_dir()).unwrap_or(false) { return Err("Output directory does not exist.".into()); }
+    Ok(())
+}
+#[cfg(windows)]
+fn publish(temp: &Path, target: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+    let a: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
+    let b: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+    if unsafe { MoveFileW(a.as_ptr(), b.as_ptr()) } == 0 { return Err(err(std::io::Error::last_os_error())); }
+    Ok(())
+}
+#[cfg(not(windows))]
+fn publish(temp: &Path, target: &Path) -> Result<()> {
+    fs::hard_link(temp, target).map_err(err)?; fs::remove_file(temp).map_err(err)
+}
+fn read_log<R: Read + Send + 'static>(mut stream: R, app: AppHandle) {
+    thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => { let _ = app.emit("encode-log", String::from_utf8_lossy(&buf[..n]).into_owned()); }
+            }
+        }
+    });
+}
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Finished { success: bool, cancelled: bool, target: String, error: String }
+#[tauri::command]
+pub fn start_encode(app: AppHandle, state: State<'_, Runtime>, exe: String, source: String, target: String, options: Options) -> Result<String> {
+    let target_path = PathBuf::from(&target);
+    validate_target(&target_path)?;
+    if !Path::new(&exe).is_file() || !Path::new(&source).is_file() { return Err("Executable or source file not found.".into()); }
+    let mut guard = state.child.lock().map_err(err)?;
+    if guard.is_some() { return Err("An encode is already running.".into()); }
+    let temp = target_path.with_file_name(format!(".{}.partial.{}", uuid::Uuid::new_v4(), target_path.extension().unwrap().to_string_lossy()));
+    let a = args(&source, &temp.to_string_lossy(), &options)?;
+    let mut cmd = Command::new(&exe);
+    let mut child = quiet(&mut cmd).args(&a).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(err)?;
+    if let Some(s) = child.stdout.take() { read_log(s, app.clone()); }
+    if let Some(s) = child.stderr.take() { read_log(s, app.clone()); }
+    state.cancelled.store(false, Ordering::SeqCst);
+    *guard = Some(child);
+    drop(guard);
+    let command = std::iter::once(exe).chain(a).map(|s| quote(&s)).collect::<Vec<_>>().join(" ");
+    let _ = app.emit("encode-log", format!("{command}\n"));
+    thread::spawn(move || {
+        let state = app.state::<Runtime>();
+        let status = loop {
+            let mut guard = state.child.lock().unwrap();
+            match guard.as_mut().unwrap().try_wait() {
+                Ok(Some(s)) => { *guard = None; break Ok(s.success()); }
+                Ok(None) => (),
+                Err(e) => { *guard = None; break Err(err(e)); }
+            }
+            drop(guard);
+            thread::sleep(Duration::from_millis(100));
+        };
+        let cancelled = state.cancelled.load(Ordering::SeqCst);
+        let mut error = String::new();
+        let success = if !cancelled && matches!(status, Ok(true)) {
+            match publish(&temp, &target_path) { Ok(()) => true, Err(e) => { error = e; false } }
+        } else { error = status.err().unwrap_or_else(|| "NVEncC exited unsuccessfully. Check the log.".into()); false };
+        if !success { let _ = fs::remove_file(&temp); }
+        let _ = app.emit("encode-finished", Finished { success, cancelled, target, error });
+        if state.closing.load(Ordering::SeqCst) && !state.downloading.load(Ordering::SeqCst) { app.exit(0); }
+    });
+    Ok(command)
+}
+#[tauri::command]
+pub fn cancel_encode(state: State<'_, Runtime>) -> Result<()> {
+    state.cancelled.store(true, Ordering::SeqCst);
+    if let Some(child) = state.child.lock().map_err(err)?.as_mut() { child.kill().map_err(err)?; }
+    Ok(())
+}
+#[tauri::command]
+pub async fn compare_frames(ffmpeg: String, source: String, output_file: String, start: f64) -> Result<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut frames = Vec::new();
+        for (file, time) in [(source, start), (output_file, 0.0)] {
+            let t = time.to_string();
+            let p = output(&ffmpeg, &["-v","error","-ss",&t,"-i",&file,"-frames:v","1","-vf","scale=960:-2","-f","image2pipe","-vcodec","png","-"])?;
+            if !p.status.success() || p.stdout.is_empty() { return Err(String::from_utf8_lossy(&p.stderr).into_owned()); }
+            frames.push(format!("data:image/png;base64,{}", STANDARD.encode(p.stdout)));
+        }
+        Ok(frames)
+    }).await.map_err(err)?
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Release { tag: String, url: String, digest: String, size: u64 }
+fn release() -> Result<Release> {
+    let client = reqwest::blocking::Client::builder().user_agent("VSR-Studio")
+        .timeout(Duration::from_secs(900)).build().map_err(err)?;
+    let data: Value = client.get("https://api.github.com/repos/rigaya/NVEnc/releases/latest")
+        .send().map_err(err)?.error_for_status().map_err(err)?.json().map_err(err)?;
+    let assets = data["assets"].as_array().ok_or("Release has no assets.")?;
+    let matches: Vec<_> = assets.iter().filter(|a| {
+        let n = a["name"].as_str().unwrap_or("");
+        n.starts_with("NVEncC_") && n.ends_with("_x64.7z")
+    }).collect();
+    if matches.len() != 1 { return Err("No unique NVEncC x64 archive in the latest release.".into()); }
+    let a = matches[0];
+    let url = a["browser_download_url"].as_str().unwrap_or("");
+    let digest = a["digest"].as_str().unwrap_or("").strip_prefix("sha256:").unwrap_or("");
+    if !url.starts_with("https://github.com/rigaya/NVEnc/releases/download/") ||
+        digest.len() != 64 || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Release URL or SHA-256 digest is invalid.".into());
+    }
+    Ok(Release { tag: data["tag_name"].as_str().unwrap_or("release").into(),
+        url: url.into(), digest: digest.to_ascii_lowercase(), size: a["size"].as_u64().unwrap_or(0) })
+}
+#[tauri::command]
+pub async fn latest_release() -> Result<Release> {
+    tauri::async_runtime::spawn_blocking(release).await.map_err(err)?
+}
+fn bundled_7zip(app: &AppHandle) -> Result<PathBuf> {
+    let path = app.path().resource_dir().map_err(err)?.join("7zip").join("7z.exe");
+    if path.is_file() { return Ok(path); }
+    #[cfg(debug_assertions)] {
+        let dev = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/7zip/7z.exe");
+        if dev.is_file() { return Ok(dev); }
+    }
+    Err("Bundled 7-Zip extractor is missing. Reinstall VSR Studio.".into())
+}
+fn safe_listing(exe: &Path, archive: &Path) -> Result<()> {
+    let mut cmd = Command::new(exe);
+    let p = quiet(&mut cmd).args(["l","-slt","-sccUTF-8"]).arg(archive).output().map_err(err)?;
+    if !p.status.success() { return Err(String::from_utf8_lossy(&p.stderr).into_owned()); }
+    let listing = String::from_utf8_lossy(&p.stdout);
+    let members = listing.split_once("----------").ok_or("Archive has no entries.")?.1;
+    for line in members.lines() {
+        if line.starts_with("Symbolic Link = ") || line.starts_with("Hard Link = ") {
+            return Err("Archive links are not allowed.".into());
+        }
+        if let Some(name) = line.strip_prefix("Path = ") {
+            let n = name.replace('\\', "/");
+            if n.starts_with('/') || n.contains(':') || n.split('/').any(|p| p == "..") {
+                return Err("Unsafe archive path.".into());
+            }
+        }
+    }
+    Ok(())
+}
+fn download(app: &AppHandle) -> Result<String> {
+    let r = release()?;
+    let state = app.state::<Runtime>();
+    let root = local_root().join("tools");
+    fs::create_dir_all(&root).map_err(err)?;
+    let temp = tempfile::Builder::new().prefix("nvencc-").tempdir_in(&root).map_err(err)?;
+    let archive = temp.path().join("release.7z");
+    let client = reqwest::blocking::Client::builder().user_agent("VSR-Studio")
+        .timeout(Duration::from_secs(900)).build().map_err(err)?;
+    let mut response = client.get(&r.url).send().map_err(err)?.error_for_status().map_err(err)?;
+    let mut file = fs::File::create(&archive).map_err(err)?;
+    let mut hash = Sha256::new();
+    let mut count = 0u64;
+    let mut buf = [0u8; 1024 * 1024];
+    loop {
+        if state.download_cancel.load(Ordering::SeqCst) { return Err("Download cancelled.".into()); }
+        let n = response.read(&mut buf).map_err(err)?;
+        if n == 0 { break; }
+        count += n as u64;
+        if count > r.size { return Err("Download exceeds expected size.".into()); }
+        file.write_all(&buf[..n]).map_err(err)?;
+        hash.update(&buf[..n]);
+        let _ = app.emit("download-progress", (count as f64 * 100.0 / r.size.max(1) as f64) as i32);
+    }
+    drop(file);
+    let digest = format!("{:x}", hash.finalize());
+    if count != r.size || digest != r.digest { return Err("Release size or SHA-256 checksum mismatch.".into()); }
+    let exe = bundled_7zip(app)?;
+    safe_listing(&exe, &archive)?;
+    let unpack = temp.path().join("unpacked");
+    let _ = app.emit("download-progress", -1i32);
+    let mut cmd = Command::new(exe);
+    let mut child = quiet(&mut cmd).arg("x").arg(&archive)
+        .arg(format!("-o{}", unpack.display())).args(["-y","-bd"])
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(err)?;
+    loop {
+        if state.download_cancel.load(Ordering::SeqCst) {
+            let _ = child.kill(); let _ = child.wait(); return Err("Installation cancelled.".into());
+        }
+        if let Some(status) = child.try_wait().map_err(err)? {
+            if !status.success() { return Err("7-Zip extraction failed.".into()); }
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let found: Vec<_> = WalkDir::new(&unpack).follow_links(false).into_iter().filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file() && e.file_name().to_string_lossy().eq_ignore_ascii_case("NVEncC64.exe"))
+        .map(|e| e.path().to_path_buf()).collect();
+    if found.len() != 1 { return Err("Archive must contain exactly one NVEncC64.exe.".into()); }
+    let relative = found[0].strip_prefix(&unpack).map_err(err)?.to_path_buf();
+    let tag: String = r.tag.chars().filter(|c| c.is_ascii_alphanumeric() || ".-_".contains(*c)).collect();
+    let dest = root.join(format!("NVEncC-{}-{}", tag, uuid::Uuid::new_v4()));
+    fs::rename(&unpack, &dest).map_err(err)?;
+    Ok(dest.join(relative).to_string_lossy().into_owned())
+}
+#[tauri::command]
+pub async fn download_nvencc(app: AppHandle) -> Result<String> {
+    {
+        let state = app.state::<Runtime>();
+        if state.downloading.swap(true, Ordering::SeqCst) { return Err("A download is already running.".into()); }
+        state.download_cancel.store(false, Ordering::SeqCst);
+    }
+    let task_app = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || download(&task_app)).await.map_err(err);
+    app.state::<Runtime>().downloading.store(false, Ordering::SeqCst);
+    if app.state::<Runtime>().closing.load(Ordering::SeqCst) &&
+        app.state::<Runtime>().child.lock().unwrap().is_none() { app.exit(0); }
+    result?
+}
+#[tauri::command]
+pub fn cancel_download(state: State<'_, Runtime>) { state.download_cancel.store(true, Ordering::SeqCst); }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn options() -> Options {
+        Options { width:3840, height:2160, algorithm:"ngx-vsr".into(), quality:4, strength:1.0,
+            codec:"hevc".into(), cq:23.0, maxrate:0, audio:"copy".into(), preserve:true,
+            preview:false, start:0.0, length:20.0 }
+    }
+    #[test] fn command_contains_vsr() {
+        let a = args("input video.mp4", "out.mkv", &options()).unwrap();
+        assert!(a.iter().any(|s| s == "algo=ngx-vsr,vsr-quality=4,vsr-strength=1"));
+        assert!(a.iter().any(|s| s == "main10"));
+    }
+    #[test] fn rejects_odd_size() {
+        let mut o = options(); o.width = 123;
+        assert!(args("in", "out", &o).is_err());
+    }
+    #[test] fn quotes_paths() { assert_eq!(quote("a b"), "\"a b\""); }
+}

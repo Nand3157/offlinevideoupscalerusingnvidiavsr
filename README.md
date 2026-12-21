@@ -1,12 +1,20 @@
 # VSR Studio
 
+## Rust and Material UI edition
+
+The [Rust desktop edition](rust-desktop/README.md) uses Tauri, React and Material UI. Windows builds are available as `VSR-Studio-Rust-2.1.0-Setup.exe` and `VSR-Studio-Rust-2.1.0-Portable.zip`. Select the palette icon to switch between Studio dark, Daylight, Graphite and Violet. Your choice is saved locally. The information icon shows version, requirements and privacy details. The original Python edition remains available below.
+
+NVEncC and the GPU determine video encoding throughput. The Rust edition changes the desktop application runtime.
+
 ## Windows installer
 
-Run `VSR-Studio-Setup-1.0.2.exe` to install for the current user. The installer uses the local application data Programs folder and adds a Start menu shortcut and an uninstall entry. A desktop shortcut is optional. NVIDIA drivers and optional FFmpeg tools are configured separately.
+Run `VSR-Studio-Setup-1.0.4.exe` to install for the current user. The installer uses the local application data Programs folder and adds a Start menu shortcut and an uninstall entry. A desktop shortcut is optional. NVIDIA drivers and optional FFmpeg tools are configured separately.
 
 ## Download NVEncC
 
 Open Tool settings and select Download official NVEncC. The app looks up the latest rigaya NVEnc x64 release on GitHub, shows its download size, verifies the SHA-256 digest supplied by GitHub, and extracts the complete archive under the current user's local application data folder. It then configures the executable path and runs checks. Internet access is needed for this optional download. Videos are never uploaded. You can also browse to an existing installation.
+
+The app bundles 7-Zip 25.01 for BCJ2 archive support. Its license is in `vendor/7zip/License.txt` and is installed under `licenses/7-Zip`. Corresponding 7-Zip source is available from the [upstream release](https://github.com/ip7z/7zip/releases/tag/25.01).
 
 To rebuild, install Inno Setup 6, run `build.ps1` to produce the application executable, then run `build-installer.ps1` in PowerShell.
 

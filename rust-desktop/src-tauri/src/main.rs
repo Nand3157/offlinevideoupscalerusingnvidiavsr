@@ -1,0 +1,22 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod backend;
+use tauri::Manager;
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(backend::Runtime::default())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                backend::on_close(window.app_handle(), api);
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            backend::load_tools, backend::save_tools, backend::check_tools,
+            backend::probe_video, backend::build_command, backend::start_encode,
+            backend::cancel_encode, backend::compare_frames, backend::scan_folder,
+            backend::latest_release, backend::download_nvencc, backend::cancel_download
+        ])
+        .run(tauri::generate_context!())
+        .expect("failed to run VSR Studio");
+}
