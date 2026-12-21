@@ -2,7 +2,11 @@
 
 ## Windows installer
 
-Run `VSR-Studio-Setup-1.0.1.exe` to install for the current user. The installer uses the local application data Programs folder and adds a Start menu shortcut and an uninstall entry. A desktop shortcut is optional. NVEncC, NVIDIA drivers and optional FFmpeg tools are configured separately in Tool settings.
+Run `VSR-Studio-Setup-1.0.2.exe` to install for the current user. The installer uses the local application data Programs folder and adds a Start menu shortcut and an uninstall entry. A desktop shortcut is optional. NVIDIA drivers and optional FFmpeg tools are configured separately.
+
+## Download NVEncC
+
+Open Tool settings and select Download official NVEncC. The app looks up the latest rigaya NVEnc x64 release on GitHub, shows its download size, verifies the SHA-256 digest supplied by GitHub, and extracts the complete archive under the current user's local application data folder. It then configures the executable path and runs checks. Internet access is needed for this optional download. Videos are never uploaded. You can also browse to an existing installation.
 
 To rebuild, install Inno Setup 6, run `build.ps1` to produce the application executable, then run `build-installer.ps1` in PowerShell.
 

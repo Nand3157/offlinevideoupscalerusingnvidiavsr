@@ -11,9 +11,10 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
     QLabel, QPushButton, QFileDialog, QTableWidget, QTableWidgetItem, QHeaderView,
     QAbstractItemView, QComboBox, QSpinBox, QDoubleSpinBox, QCheckBox, QGroupBox,
     QFormLayout, QSplitter, QProgressBar, QPlainTextEdit, QMessageBox, QDialog,
-    QLineEdit, QScrollArea)
+    QLineEdit, QScrollArea, QProgressDialog)
 
 import core
+import downloader
 
 
 class Task(QThread):
@@ -27,6 +28,23 @@ class Task(QThread):
     def run(self):
         try:
             self.result.emit(self.fn(*self.args))
+        except Exception as exc:
+            self.error.emit(str(exc))
+
+
+class DownloadTask(QThread):
+    progress = Signal(int)
+    result = Signal(object)
+    error = Signal(str)
+
+    def __init__(self, asset, parent=None):
+        super().__init__(parent)
+        self.asset = asset
+
+    def run(self):
+        try:
+            path = downloader.install(self.asset, self.progress.emit, self.isInterruptionRequested)
+            self.result.emit(path)
         except Exception as exc:
             self.error.emit(str(exc))
 
@@ -247,6 +265,53 @@ class Window(QMainWindow):
                     fields[n].setText(path)
             self.button(row, "Browse", browse)
             box.addLayout(row)
+        download_row = QHBoxLayout()
+        def download():
+            def offer(asset):
+                if not d.isVisible():
+                    return
+                size = asset["size"] / (1024 * 1024)
+                answer = QMessageBox.question(d, "Download NVEncC",
+                    f'Download official NVEncC {asset["tag"]} x64 ({size:.0f} MiB) from GitHub? '
+                    "It will be verified and extracted into your local application data folder.")
+                if answer != QMessageBox.Yes:
+                    return
+                progress = QProgressDialog("Downloading NVEncC...", "Cancel", 0, 100, d)
+                progress.setWindowModality(Qt.WindowModal)
+                progress.setAutoClose(False)
+                progress.setMinimumDuration(0)
+                task = DownloadTask(asset, self)
+                self.tasks.add(task)
+                progress.canceled.connect(task.requestInterruption)
+                d.finished.connect(task.requestInterruption)
+                def update(value):
+                    if value < 0:
+                        progress.setRange(0, 0)
+                        progress.setLabelText("Extracting verified archive...")
+                    else:
+                        progress.setValue(value)
+                def installed(path):
+                    progress.close()
+                    fields["NVEncC"].setText(path)
+                    self.tools["NVEncC"] = path
+                    self.settings.setValue("NVEncC", path)
+                    self.check_tools()
+                    report.setPlainText("NVEncC installed at\n" + path)
+                def failed(message):
+                    progress.close()
+                    if not task.isInterruptionRequested():
+                        QMessageBox.warning(d, "NVEncC download failed", message)
+                task.progress.connect(update)
+                task.result.connect(installed)
+                task.error.connect(failed)
+                task.finished.connect(lambda: self.tasks.discard(task))
+                task.finished.connect(task.deleteLater)
+                task.start()
+            self.background(downloader.release, (), offer,
+                lambda msg: QMessageBox.warning(d, "Release lookup failed", msg) if d.isVisible() else None)
+        self.button(download_row, "Download official NVEncC", download)
+        download_row.addStretch()
+        box.addLayout(download_row)
         report = QPlainTextEdit()
         report.setReadOnly(True)
         box.addWidget(report)
