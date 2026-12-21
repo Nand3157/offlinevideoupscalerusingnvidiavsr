@@ -5,4 +5,7 @@ export type Options = {
   aspect: string; preset: string; rateMode: string; bitrate: number; multipass: string;
   aq: boolean; temporalAq: boolean; lookahead: number; gop: number; depth: number;
   audioBitrate: number; subtitles: boolean; chapters: boolean;
+  deinterlace: string; denoise: number; deband: number;
+  scenes: { start: number; end: number; quality: number }[];
+  sceneSource?: string;
 };

@@ -1,6 +1,6 @@
 # VSR Studio for Rust
 
-Version 2.4.0 is the Windows desktop edition. Select the information icon in the app header for version, requirements and privacy details. The palette icon switches between Studio dark, Daylight, Graphite and Violet. The app remembers your selection.
+Version 2.5.0 is the Windows desktop edition. Select the information icon in the app header for version, requirements and privacy details. The palette icon switches between Studio dark, Daylight, Graphite and Violet. The app remembers your selection.
 
 ## What it does
 
@@ -12,7 +12,7 @@ Version 2.4.0 is the Windows desktop edition. Select the information icon in the
 
 ## Install
 
-Run `VSR-Studio-Rust-2.4.0-Setup.exe`, or extract the entire portable ZIP and run `VSR Studio.exe`. Keep the included `7zip` directory beside the portable executable.
+Run `VSR-Studio-Rust-2.5.0-Setup.exe`, or extract the entire portable ZIP and run `VSR Studio.exe`. Keep the included `7zip` directory beside the portable executable.
 
 Windows x64 and Microsoft Edge WebView2 Runtime are required. RTX VSR needs a compatible NVIDIA GPU and driver. Open Tool settings to download NVEncC or select an existing installation. Configure ffmpeg and ffprobe for frame comparison and metadata.
 
@@ -51,6 +51,16 @@ Add files or folders, choose export settings, and export the queue. Pause takes 
 The comparison viewer requires ffmpeg and ffprobe. It offers side-by-side, wipe, source-only and output-only views, a frame timeline, synchronized zoom and pan, and fullscreen. Use Left and Right to step one frame, Shift with an arrow to step ten, Home and End to jump, and F to toggle fullscreen. Adjust the source sync offset if a preview seek lands near a keyframe. Variable-frame-rate sources may require manual alignment.
 
 Open Export & performance for the GPU dashboard, source-based recommendations, estimated output size, reusable JSON presets, local export history and a VSR benchmark. Benchmarking runs four short temporary exports at quality levels 1–4 and removes the clips afterward. GPU telemetry requires `nvidia-smi`. Quality-mode size estimates are heuristic and depend on video content.
+
+## Video quality
+
+The Video quality filters section exposes BWDIF deinterlacing, HQDN3D noise reduction and NVEncC debanding. Automatic deinterlacing uses interlaced frame flags. Explicit field order processes every frame. Strong filters can remove fine detail.
+
+Select a queued source and open Video quality analysis to detect cuts with FFmpeg. Higher thresholds generally produce fewer cuts. Adjust each scene's Quality VBR value and apply the zones. NVEncC's dynamic rate control applies them to the matching source during full exports. Preview clips use the global setting. Scans decode the entire source and are limited to 200 scenes.
+
+After an export or preview, measure SSIM and PSNR against a Lanczos-scaled source reference for up to 120 seconds. These metrics require aligned frames and measure reference similarity, which may penalize VSR enhancements. The comparison viewer can also render a local 10-second, reduced-resolution synchronized playback proxy with zoom. Playback rendering requires an FFmpeg build with libx264. Use the frame viewer for detailed inspection.
+
+FFmpeg and ffprobe are required for analysis. Filters and dynamic rate control depend on the installed NVEncC version. See the [NVEncC option reference](https://github.com/rigaya/NVEnc/blob/master/NVEncC_Options.en.md) and [FFmpeg filter reference](https://ffmpeg.org/ffmpeg-filters.html).
 
 NVEncC and the NVIDIA GPU perform video encoding. Rust reduces the amount of runtime infrastructure in the desktop application; encoding throughput depends on the GPU, source, filters and encoder settings.
 

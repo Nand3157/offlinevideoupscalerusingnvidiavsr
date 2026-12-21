@@ -28,6 +28,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import FrameCompare from "./FrameCompare";
 import PerformancePanel from "./PerformancePanel";
+import QualityPanel from "./QualityPanel";
 import type { Options } from "./types";
 
 type Tools = { nvencc: string; ffmpeg: string; ffprobe: string };
@@ -70,7 +71,8 @@ const initial: Options = { width: 3840, height: 2160, algorithm: "ngx-vsr", qual
   strength: 1, codec: "hevc", cq: 23, maxrate: 0, audio: "copy", preserve: true,
   preview: false, start: 0, length: 20, aspect: "fit", preset: "P4", rateMode: "quality",
   bitrate: 12000, multipass: "none", aq: false, temporalAq: false, lookahead: 0, gop: 0,
-  depth: 10, audioBitrate: 192, subtitles: false, chapters: false };
+  depth: 10, audioBitrate: 192, subtitles: false, chapters: false,
+  deinterlace: "off", denoise: 0, deband: 0, scenes: [] };
 const emptyTools: Tools = { nvencc: "", ffmpeg: "", ffprobe: "" };
 const name = (p: string) => p.split(/[\\/]/).pop() || p;
 const outputFor = (p: string, ext = "mkv") => p.replace(/\.[^.\\/]+$/, "") + "_upscaled." + ext;
@@ -113,6 +115,7 @@ function App() {
   const [settings, setSettings] = useState(false);
   const [about, setAbout] = useState(false);
   const [performance, setPerformance] = useState(false);
+  const [qualityPanel, setQualityPanel] = useState(false);
   const [report, setReport] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
@@ -254,7 +257,7 @@ function App() {
     const list = preview ? (selectedJob ? [selectedJob] : []) : jobsRef.current.filter(j => j.status !== "Done");
     if (!list.length) return;
     queue.current = list.map(j => ({ id: j.id, target: preview ? previewFor(j.output) : j.output,
-      options: { ...options, preview } }));
+      options: { ...options, preview, scenes: options.sceneSource === j.source ? options.scenes : [] } }));
     pausedRef.current = false; setPaused(false); setBusy(true); setShowLog(true); void next();
   };
   const togglePause = () => {
@@ -270,7 +273,8 @@ function App() {
     if (!selectedJob) return;
     try {
       const cmd = selectedJob.command || await invoke<string>("build_command", { exe: tools.nvencc || "NVEncC64.exe",
-        source: selectedJob.source, target: selectedJob.output, options });
+        source: selectedJob.source, target: selectedJob.output,
+        options: { ...options, scenes: options.sceneSource === selectedJob.source ? options.scenes : [] } });
       await navigator.clipboard.writeText(cmd); setNotice("Command copied.");
     } catch (e) { setNotice(message(e)); }
   };
@@ -317,7 +321,7 @@ function App() {
     if (dims[p]) setOptions(o => ({ ...o, width: dims[p][0], height: dims[p][1] }));
   };
   const applyOptions = (o: Options) => {
-    setOptions(o);
+    setOptions({ ...initial, ...o });
     setResolution(o.width === 1920 && o.height === 1080 ? "1080p" :
       o.width === 2560 && o.height === 1440 ? "1440p" : o.width === 3840 && o.height === 2160 ? "4K" : "Custom");
   };
@@ -390,6 +394,7 @@ function App() {
           <Stack direction="row" gap={1} flexWrap="wrap">
             <Button variant="outlined" startIcon={<PlayArrowIcon />} disabled={!selectedJob || busy} onClick={() => start(true)}>Preview clip</Button>
             <Button variant="outlined" startIcon={<CompareIcon />} disabled={!selectedJob?.result} onClick={compare}>Compare frames</Button>
+            <Button variant="outlined" disabled={busy} onClick={() => setQualityPanel(true)}>Video quality analysis</Button>
             <Button startIcon={<ContentCopyIcon />} disabled={!selectedJob} onClick={() => void copy()}>Copy command</Button>
           </Stack>
           <Paper variant="outlined" sx={panel}>
@@ -456,6 +461,10 @@ function App() {
             {options.rateMode !== "cbr" && <Setting label="Maximum bitrate" help="Cap the video bitrate in kb/s. Zero uses the encoder default.">
               {numeric("kb/s","maxrate",0,200000)}
             </Setting>}
+            {!!options.scenes.length && <Alert severity={options.rateMode === "quality" ? "info" : "warning"}>
+              {options.scenes.length} scene quality zones for one source. Zones require Quality VBR.
+              <Button size="small" onClick={() => setOptions(o => ({ ...o, scenes: [], sceneSource: undefined }))}>Clear zones</Button>
+            </Alert>}
             <Setting label="Audio" help="Copy preserves original audio. AAC re-encoding can improve compatibility with MP4.">
               <TextField select value={options.audio} onChange={e => change("audio",e.target.value)}>
                 <MenuItem value="copy">Copy streams</MenuItem><MenuItem value="aac">Encode AAC</MenuItem>
@@ -467,6 +476,23 @@ function App() {
             <Setting label="HDR and color" help="Copy source color tags and static HDR metadata when supported. This does not convert SDR to HDR.">
               <FormControlLabel control={<Switch checked={options.preserve} onChange={e => change("preserve",e.target.checked)} />} label="Preserve metadata" />
             </Setting>
+            <Accordion disableGutters><AccordionSummary expandIcon={<ExpandMoreIcon />}><Typography fontWeight={700}>Video quality filters</Typography></AccordionSummary>
+              <AccordionDetails><Stack spacing={2}>
+                <Setting label="Deinterlace" help="Automatic mode processes frames flagged as interlaced. Explicit field order processes every frame.">
+                  <TextField select value={options.deinterlace || "off"} onChange={e => change("deinterlace",e.target.value)}>
+                    <MenuItem value="off">Off</MenuItem><MenuItem value="auto">Automatic field order</MenuItem>
+                    <MenuItem value="tff">Top field first</MenuItem><MenuItem value="bff">Bottom field first</MenuItem>
+                  </TextField>
+                </Setting>
+                <Setting label={`Noise reduction · ${options.denoise.toFixed(1)}`} help="HQDN3D reduces spatial and temporal noise. Higher values can remove fine detail and film grain. Zero disables it.">
+                  <Slider aria-label="Noise reduction" min={0} max={10} step={0.5} value={options.denoise} onChange={(_,v) => change("denoise",v as number)} />
+                </Setting>
+                <Setting label={`Debanding · ${options.deband}`} help="Reduces visible color bands using NVEncC's deband filter. Strong settings can soften edges. Zero disables it.">
+                  <Slider aria-label="Debanding" min={0} max={31} step={1} value={options.deband} onChange={(_,v) => change("deband",v as number)} />
+                </Setting>
+                <Button variant="outlined" onClick={() => setQualityPanel(true)}>Scenes and quality metrics</Button>
+              </Stack></AccordionDetails>
+            </Accordion>
             <Accordion disableGutters><AccordionSummary expandIcon={<ExpandMoreIcon />}><Typography fontWeight={700}>Advanced encoding</Typography></AccordionSummary>
               <AccordionDetails><Stack spacing={2}>
                 <Setting label="Encoder preset" help="P1 favors speed. P7 favors quality and can take longer. P4 is the default.">
@@ -521,7 +547,7 @@ function App() {
           <Box sx={{ display: "flex", alignItems: "center", gap: 1.5 }}>
             <Box sx={{ width: 44, height: 44, display: "grid", placeItems: "center", bgcolor: colors.drop, color: "primary.main", borderRadius: 2 }}><MovieIcon /></Box>
             <Box><Typography fontWeight={750}>VSR Studio</Typography>
-              <Typography variant="caption" color="text.secondary">Rust edition · Version 2.4.0</Typography></Box>
+              <Typography variant="caption" color="text.secondary">Rust edition · Version 2.5.0</Typography></Box>
           </Box>
           <Typography variant="body2">A local desktop workspace for upscaling DRM-free videos with NVIDIA RTX Video Super Resolution and rigaya’s NVEncC.</Typography>
           <Divider />
@@ -563,6 +589,9 @@ function App() {
         <Button onClick={async () => { const p = await save({ defaultPath: editPath, filters: [{ name: "Video", extensions: ["mkv","mp4"] }] }); if (p) setEditPath(p); }}>Browse</Button></DialogContent>
       <DialogActions><Button onClick={() => setEdit(null)}>Cancel</Button><Button onClick={() => void editOutput()}>Apply</Button></DialogActions></Dialog>
     {comparison && <FrameCompare {...comparison} ffmpeg={tools.ffmpeg} ffprobe={tools.ffprobe} onClose={() => setComparison(null)} />}
+    {qualityPanel && <QualityPanel source={selectedJob?.source || ""} output={selectedJob?.result?.path || ""}
+      start={selectedJob?.result?.start || 0} tools={tools} options={options} busy={busy}
+      onApply={o => { applyOptions(o); setQualityPanel(false); }} onClose={() => setQualityPanel(false)} />}
     {performance && <PerformancePanel options={options} setOptions={applyOptions} tools={tools}
       source={selectedJob?.source || ""} output={selectedJob?.output || ""} busy={busy}
       onClose={() => setPerformance(false)} onQueue={async (source, output) => {

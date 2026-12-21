@@ -57,6 +57,9 @@ export default function FrameCompare({ source, output, start, ffmpeg, ffprobe, o
   const [images, setImages] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [playback, setPlayback] = useState("");
+  const [rendering, setRendering] = useState(false);
+  const [playZoom, setPlayZoom] = useState(1);
   const cache = useRef(new Map<string, string[]>());
   const request = useRef(0);
   const nativeChanged = useRef(false);
@@ -108,13 +111,22 @@ export default function FrameCompare({ source, output, start, ffmpeg, ffprobe, o
     if (nativeChanged.current) void getCurrentWindow().setFullscreen(false).catch(() => {});
   }, []);
   const close = () => {
+    if (rendering) return;
     ++request.current;
     if (nativeChanged.current) void getCurrentWindow().setFullscreen(false).catch(() => {});
     nativeChanged.current = false;
     onClose();
   };
+  const makePlayback = async () => {
+    setRendering(true); setError("");
+    try {
+      setPlayback(await invoke<string>("comparison_playback", { ffmpeg, source, outputFile: output,
+        sourceTime: Math.max(0, start + (frame + offset) / fps), outputTime: frame / fps }));
+    } catch (e) { setError(String(e)); } finally { setRendering(false); }
+  };
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
+      if (playback || rendering) return;
       if ((e.target as HTMLElement)?.closest("input,textarea,select,[contenteditable=true],[role=combobox]")) return;
       if (e.key === "Escape" && full) { e.preventDefault(); e.stopPropagation(); void setFullscreen(false); return; }
       if (e.key.toLowerCase() === "f") { e.preventDefault(); void setFullscreen(!full); return; }
@@ -128,7 +140,7 @@ export default function FrameCompare({ source, output, start, ffmpeg, ffprobe, o
     };
     window.addEventListener("keydown", key, true);
     return () => window.removeEventListener("keydown", key, true);
-  }, [full, info, last, setFullscreen]);
+  }, [full, info, last, setFullscreen, playback, rendering]);
   const pane = (v: View) => <Pane images={images} view={v} wipe={wipe} zoom={zoom} pan={pan} setPan={setPan} />;
   return <Dialog open onClose={(_, reason) => { if (reason === "escapeKeyDown" && full) void setFullscreen(false); else close(); }}
     fullScreen={full} maxWidth={false}
@@ -152,6 +164,8 @@ export default function FrameCompare({ source, output, start, ffmpeg, ffprobe, o
           {[1, 1.25, 1.5, 2, 4].map(z => <MenuItem key={z} value={z}>{z === 1 ? "Fit" : `${z*100}%`}</MenuItem>)}
         </TextField>
         <Tooltip title="Reset zoom and pan"><IconButton onClick={() => { setZoom(1); setPan(zero); }}><RestartAltIcon /></IconButton></Tooltip>
+        <Button variant="outlined" disabled={!info || rendering} onClick={() => void makePlayback()}>Play synchronized clip</Button>
+        {rendering && <Button onClick={() => void invoke("cancel_benchmark")}>Cancel rendering</Button>}
         <TextField select label="Detail" value={width} onChange={e => setWidth(Number(e.target.value))} sx={{ width: 145 }}>
           <MenuItem value={1920}>Up to 1920 px</MenuItem><MenuItem value={3840}>Up to 3840 px</MenuItem><MenuItem value={0}>Original pixels</MenuItem>
         </TextField>
@@ -193,6 +207,22 @@ export default function FrameCompare({ source, output, start, ffmpeg, ffprobe, o
         Source starts at {clock(start)}. Adjust sync for approximate preview seeks. Variable-frame-rate clips may need manual alignment.
       </Typography>
     </DialogContent>
-    <DialogActions><Button onClick={close}>Close comparison</Button></DialogActions>
+    <DialogActions><Button disabled={rendering} onClick={close}>Close comparison</Button></DialogActions>
+    <Dialog open={!!playback} maxWidth="lg" fullWidth onClose={() => setPlayback("")}>
+      <DialogTitle>Synchronized playback</DialogTitle>
+      <DialogContent>
+        <Stack spacing={2}>
+          <Typography variant="body2">Source on the left, output on the right. Both views share one playback clock. This local 10-second proxy uses reduced resolution.</Typography>
+          <TextField select label="Playback zoom" value={playZoom} onChange={e => setPlayZoom(Number(e.target.value))}>
+            {[1,1.5,2,3].map(z => <MenuItem key={z} value={z}>{z*100}%</MenuItem>)}
+          </TextField>
+          <Box sx={{ overflow: "auto", maxHeight: "65vh", bgcolor: "#080b0f" }}>
+            <Box component="video" key={playback} src={playback} controls autoPlay playsInline
+              sx={{ display: "block", width: `${playZoom*100}%`, maxWidth: "none" }} />
+          </Box>
+        </Stack>
+      </DialogContent>
+      <DialogActions><Button onClick={() => setPlayback("")}>Close playback</Button></DialogActions>
+    </Dialog>
   </Dialog>;
 }

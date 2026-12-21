@@ -58,7 +58,21 @@ pub struct Options {
     pub aspect: String, pub preset: String, pub rate_mode: String, pub bitrate: u32,
     pub multipass: String, pub aq: bool, pub temporal_aq: bool, pub lookahead: u32,
     pub gop: u32, pub depth: u32, pub audio_bitrate: u32, pub subtitles: bool, pub chapters: bool,
+    #[serde(default)]
+    pub deinterlace: String,
+    #[serde(default)]
+    pub denoise: f64,
+    #[serde(default)]
+    pub deband: u32,
+    #[serde(default)]
+    pub scenes: Vec<SceneZone>,
+    #[serde(default)]
+    pub scene_source: Option<String>,
 }
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneZone { pub start: f64, pub end: f64, pub quality: f64 }
 
 fn local_root() -> PathBuf {
     PathBuf::from(env::var_os("LOCALAPPDATA").unwrap_or_default()).join("VSR Studio")
@@ -150,7 +164,9 @@ fn args(source: &str, target: &str, o: &Options) -> Result<Vec<String>> {
         !["none","2pass-quarter","2pass-full"].contains(&o.multipass.as_str()) ||
         ![8,10].contains(&o.depth) || o.lookahead > 32 || o.gop > 10000 ||
         (o.rate_mode != "quality" && o.bitrate == 0) ||
-        (o.audio == "aac" && !(32..=1024).contains(&o.audio_bitrate)) {
+        (o.audio == "aac" && !(32..=1024).contains(&o.audio_bitrate)) ||
+        !["","off","auto","tff","bff"].contains(&o.deinterlace.as_str()) ||
+        !(0.0..=10.0).contains(&o.denoise) || o.deband > 31 || o.scenes.len() > 200 {
         return Err("Invalid video settings.".into());
     }
     let resize = if o.algorithm == "ngx-vsr" {
@@ -172,6 +188,29 @@ fn args(source: &str, target: &str, o: &Options) -> Result<Vec<String>> {
     if o.multipass != "none" { a.extend(["--multipass".into(),o.multipass.clone()]); }
     if o.aq { a.push("--aq".into()); }
     if o.temporal_aq { a.push("--aq-temporal".into()); }
+    if !o.deinterlace.is_empty() && o.deinterlace != "off" {
+        let deint = if o.deinterlace == "auto" { "interlaced" } else { "all" };
+        a.extend(["--vpp-bwdif".into(), format!("mode=frame,order={},deint={deint}", o.deinterlace)]);
+    }
+    if o.denoise > 0.0 {
+        a.extend(["--vpp-hqdn3d".into(), format!("luma_spatial={},chroma_spatial={},luma_temporal={},chroma_temporal={}",
+            o.denoise, o.denoise * 0.75, o.denoise * 1.5, o.denoise * 1.125)]);
+    }
+    if o.deband > 0 { a.extend(["--vpp-deband".into(), format!("thre={}", o.deband)]); }
+    // Scene zones change encoder quality. Preview seeking uses a different time origin.
+    if !o.preview && !o.scenes.is_empty() {
+        if o.rate_mode != "quality" { return Err("Scene quality zones require Quality VBR.".into()); }
+        let mut previous_end = 0.0;
+        for z in &o.scenes {
+            let max = if o.codec == "av1" { 63.0 } else { 51.0 };
+            if !z.start.is_finite() || !z.end.is_finite() || !z.quality.is_finite() ||
+                z.start < previous_end || z.end <= z.start || !(0.0..=max).contains(&z.quality) {
+                return Err("Invalid or overlapping scene quality zones.".into());
+            }
+            a.extend(["--dynamic-rc".into(), format!("start-time={:.6},end-time={:.6},qvbr={}",z.start,z.end,z.quality)]);
+            previous_end = z.end;
+        }
+    }
     if o.lookahead > 0 { a.extend(["--lookahead".into(),o.lookahead.to_string()]); }
     if o.gop > 0 { a.extend(["--gop-len".into(),o.gop.to_string()]); }
     if o.audio == "copy" { a.push("--audio-copy".into()); }
@@ -527,6 +566,139 @@ pub async fn run_benchmark(app: AppHandle, exe: String, ffprobe: String, source:
 }
 #[tauri::command]
 pub fn cancel_benchmark(state: State<'_, Runtime>) { state.benchmark_cancel.store(true, Ordering::SeqCst); }
+
+// Run local FFmpeg analysis under the same exclusive, cancellable lock as benchmarks.
+async fn analysis_task<T: Send + 'static, F: FnOnce(&Runtime) -> Result<T> + Send + 'static>(
+    app: AppHandle, work: F) -> Result<T> {
+    {
+        let state = app.state::<Runtime>();
+        let child = state.child.lock().map_err(err)?;
+        if child.is_some() || state.benchmarking.swap(true, Ordering::SeqCst) {
+            return Err("An export or analysis is already running.".into());
+        }
+        state.benchmark_cancel.store(false, Ordering::SeqCst);
+    }
+    let task_app = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || work(&task_app.state::<Runtime>()))
+        .await.map_err(err);
+    let state = app.state::<Runtime>();
+    state.benchmarking.store(false, Ordering::SeqCst);
+    if state.closing.load(Ordering::SeqCst) && !state.downloading.load(Ordering::SeqCst) &&
+        state.child.lock().unwrap().is_none() { app.exit(0); }
+    result?
+}
+
+fn analysis_process(state: &Runtime, cmd: &mut Command, dir: &Path) -> Result<(String, String)> {
+    let stdout = dir.join("stdout.log");
+    let stderr = dir.join("stderr.log");
+    let out = fs::File::create(&stdout).map_err(err)?;
+    let errfile = fs::File::create(&stderr).map_err(err)?;
+    let mut child = quiet(cmd).stdin(Stdio::null()).stdout(Stdio::from(out)).stderr(Stdio::from(errfile))
+        .spawn().map_err(err)?;
+    let status = loop {
+        if state.benchmark_cancel.load(Ordering::SeqCst) {
+            let _ = child.kill(); let _ = child.wait(); return Err("Analysis cancelled.".into());
+        }
+        if let Some(s) = child.try_wait().map_err(err)? { break s; }
+        thread::sleep(Duration::from_millis(100));
+    };
+    let errors = fs::read_to_string(stderr).unwrap_or_default();
+    if !status.success() {
+        return Err(format!("FFmpeg failed. {}", errors.chars().rev().take(1600).collect::<String>().chars().rev().collect::<String>()));
+    }
+    Ok((fs::read_to_string(stdout).map_err(err)?, errors))
+}
+
+#[derive(Serialize)]
+pub struct SceneScan { duration: f64, zones: Vec<SceneZone> }
+
+fn scene_zones(log: &str, duration: f64, quality: f64) -> Result<Vec<SceneZone>> {
+    if !duration.is_finite() || duration <= 0.0 || !quality.is_finite() {
+        return Err("Invalid duration or quality.".into());
+    }
+    let mut cuts = vec![0.0];
+    for line in log.lines() {
+        if let Some(t) = line.strip_prefix("lavfi.scd.time=").and_then(|v| v.trim().parse::<f64>().ok()) {
+            if t.is_finite() && t > *cuts.last().unwrap() && t < duration { cuts.push(t); }
+        }
+    }
+    if cuts.len() > 200 { return Err("More than 200 scenes detected. Increase the threshold and scan again.".into()); }
+    cuts.push(duration);
+    Ok(cuts.windows(2).map(|w| SceneZone { start:w[0], end:w[1], quality }).collect())
+}
+
+#[tauri::command]
+pub async fn detect_scenes(app: AppHandle, ffmpeg: String, ffprobe: String, source: String,
+                           threshold: f64, quality: f64) -> Result<SceneScan> {
+    if !(1.0..=100.0).contains(&threshold) || !(0.0..=63.0).contains(&quality) {
+        return Err("Invalid scene threshold or quality.".into());
+    }
+    analysis_task(app, move |state| {
+        let data = probe_json(&ffprobe, &source)?;
+        let duration = data["format"]["duration"].as_str().and_then(|s| s.parse::<f64>().ok())
+            .or_else(|| video_stream(&data).ok()?.get("duration")?.as_str()?.parse().ok())
+            .ok_or("Source duration is unavailable.")?;
+        let dir = tempfile::tempdir().map_err(err)?;
+        let filter = format!("scale=320:-2,scdet=threshold={threshold},metadata=mode=print:key=lavfi.scd.time:file=-");
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.args(["-hide_banner","-nostdin","-v","error","-i",&source,"-vf",&filter,"-an","-sn","-f","null","-"]);
+        let (log, _) = analysis_process(state, &mut cmd, dir.path())?;
+        Ok(SceneScan { duration, zones: scene_zones(&log, duration, quality)? })
+    }).await
+}
+
+#[derive(Serialize)]
+pub struct Metrics { ssim: String, psnr: String, frames: String }
+fn metric_value(log: &str, marker: &str) -> Option<String> {
+    log.lines().rev().find_map(|l| l.split_once(marker)
+        .map(|(_, v)| v.split_whitespace().next().unwrap_or("").to_string()))
+}
+#[tauri::command]
+pub async fn quality_metrics(app: AppHandle, ffmpeg: String, ffprobe: String, source: String,
+                             output_file: String, start: f64, seconds: u32) -> Result<Metrics> {
+    if !start.is_finite() || start < 0.0 || !(1..=120).contains(&seconds) { return Err("Invalid metric range.".into()); }
+    analysis_task(app, move |state| {
+        let data = probe_json(&ffprobe, &output_file)?;
+        let v = video_stream(&data)?;
+        let w = v["width"].as_u64().ok_or("Missing output width.")?;
+        let h = v["height"].as_u64().ok_or("Missing output height.")?;
+        let fps = stream_rate(v).ok_or("Missing output frame rate.")?;
+        if w == 0 || h == 0 || w > 16384 || h > 16384 || !fps.is_finite() || fps <= 0.0 {
+            return Err("Invalid output video metadata.".into());
+        }
+        let filter = format!("[0:v]scale={w}:{h}:flags=lanczos,fps={fps},format=yuv420p10le,setsar=1,setpts=PTS-STARTPTS,split=2[a][b];[1:v]fps={fps},format=yuv420p10le,setsar=1,setpts=PTS-STARTPTS,split=2[c][d];[c][a]ssim=shortest=1[s];[d][b]psnr=shortest=1[p]");
+        let dir = tempfile::tempdir().map_err(err)?;
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.args(["-hide_banner","-nostdin","-nostats","-ss",&start.to_string(),"-i",&source,
+            "-i",&output_file,"-filter_complex",&filter,"-map","[s]","-map","[p]",
+            "-t",&seconds.to_string(),"-an","-f","null","-"]);
+        let (_, log) = analysis_process(state, &mut cmd, dir.path())?;
+        Ok(Metrics { ssim: metric_value(&log,"All:").ok_or("SSIM result unavailable.")?,
+            psnr: metric_value(&log,"average:").ok_or("PSNR result unavailable.")?,
+            frames: metric_value(&log,"frame=").unwrap_or_default() })
+    }).await
+}
+
+#[tauri::command]
+pub async fn comparison_playback(app: AppHandle, ffmpeg: String, source: String, output_file: String,
+                                 source_time: f64, output_time: f64) -> Result<String> {
+    if !source_time.is_finite() || !output_time.is_finite() || source_time < 0.0 || output_time < 0.0 {
+        return Err("Invalid playback position.".into());
+    }
+    analysis_task(app, move |state| {
+        let dir = tempfile::tempdir().map_err(err)?;
+        let path = dir.path().join("comparison.mp4");
+        let filter = "[0:v]scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,setsar=1,setpts=PTS-STARTPTS[a];[1:v]scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,setsar=1,setpts=PTS-STARTPTS[b];[a][b]hstack=inputs=2:shortest=1[v]";
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.args(["-hide_banner","-nostdin","-v","error","-y","-ss",&source_time.to_string(),"-i",&source,
+            "-ss",&output_time.to_string(),"-i",&output_file,"-filter_complex",&filter,"-map","[v]",
+            "-t","10","-an","-c:v","libx264","-preset","veryfast","-pix_fmt","yuv420p","-movflags","+faststart"]);
+        cmd.arg(&path);
+        analysis_process(state, &mut cmd, dir.path())?;
+        let bytes = fs::read(path).map_err(err)?;
+        Ok(format!("data:video/mp4;base64,{}", STANDARD.encode(bytes)))
+    }).await
+}
 fn video_stream(v: &Value) -> Result<&Value> {
     v["streams"].as_array().and_then(|a| a.iter().find(|s| s["codec_type"] == "video"))
         .ok_or_else(|| "No video stream found.".into())
@@ -717,7 +889,8 @@ mod tests {
             codec:"hevc".into(), cq:23.0, maxrate:0, audio:"copy".into(), preserve:true,
             preview:false, start:0.0, length:20.0, aspect:"fit".into(), preset:"P4".into(),
             rate_mode:"quality".into(), bitrate:12000, multipass:"none".into(), aq:false,
-            temporal_aq:false, lookahead:0, gop:0, depth:10, audio_bitrate:192, subtitles:false, chapters:false }
+            temporal_aq:false, lookahead:0, gop:0, depth:10, audio_bitrate:192, subtitles:false, chapters:false,
+            deinterlace:"off".into(), denoise:0.0, deband:0, scenes:vec![], scene_source:None }
     }
     #[test] fn command_contains_vsr() {
         let a = args("input video.mp4", "out.mkv", &options()).unwrap();
@@ -759,5 +932,22 @@ mod tests {
         let restored: HistoryEntry = serde_json::from_slice(&json).unwrap();
         assert_eq!(restored.options.algorithm, "ngx-vsr");
         assert_eq!(restored.target, "out.mkv");
+    }
+    #[test] fn scene_detection_builds_ordered_zones() {
+        let zones = scene_zones("frame:12\nlavfi.scd.time=0.5\nframe:24\nlavfi.scd.time=1.0\n", 2.0, 22.0).unwrap();
+        assert_eq!(zones.len(), 3);
+        assert_eq!((zones[1].start, zones[1].end), (0.5, 1.0));
+        assert!(scene_zones("", f64::NAN, 22.0).is_err());
+    }
+    #[test] fn quality_filters_and_scene_zones_are_validated() {
+        let mut o = options();
+        o.deinterlace = "auto".into(); o.denoise = 4.0; o.deband = 15;
+        o.scenes = vec![SceneZone { start:0.0, end:2.0, quality:20.0 }];
+        let a = args("in", "out", &o).unwrap();
+        for flag in ["--vpp-bwdif", "--vpp-hqdn3d", "--vpp-deband", "--dynamic-rc"] {
+            assert!(a.iter().any(|v| v == flag));
+        }
+        o.scenes.push(SceneZone { start:1.0, end:3.0, quality:20.0 });
+        assert!(args("in", "out", &o).is_err());
     }
 }
