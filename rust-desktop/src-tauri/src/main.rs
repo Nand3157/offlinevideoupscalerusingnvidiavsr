@@ -14,7 +14,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             backend::load_tools, backend::save_tools, backend::check_tools,
             backend::probe_video, backend::build_command, backend::start_encode,
-            backend::cancel_encode, backend::compare_frames, backend::scan_folder,
+            backend::cancel_encode, backend::compare_frames, backend::compare_info, backend::scan_folder,
             backend::latest_release, backend::download_nvencc, backend::cancel_download
         ])
         .run(tauri::generate_context!())

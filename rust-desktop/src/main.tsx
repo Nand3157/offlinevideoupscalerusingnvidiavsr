@@ -26,6 +26,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import FrameCompare from "./FrameCompare";
 
 type Tools = { nvencc: string; ffmpeg: string; ffprobe: string };
 type Options = {
@@ -126,7 +127,7 @@ function App() {
   const [logs, setLogs] = useState("");
   const [showLog, setShowLog] = useState(false);
   const [dragging, setDragging] = useState(false);
-  const [frames, setFrames] = useState<string[]>([]);
+  const [comparison, setComparison] = useState<{ source: string; output: string; start: number } | null>(null);
   const [edit, setEdit] = useState<Job | null>(null);
   const [editPath, setEditPath] = useState("");
   const [download, setDownload] = useState<number | null>(null);
@@ -278,13 +279,11 @@ function App() {
       await navigator.clipboard.writeText(cmd); setNotice("Command copied.");
     } catch (e) { setNotice(message(e)); }
   };
-  const compare = async () => {
-    if (!selectedJob?.result || !tools.ffmpeg) { setNotice("Select a completed job and configure ffmpeg first."); return; }
-    try {
-      const images = await invoke<string[]>("compare_frames", { ffmpeg: tools.ffmpeg, source: selectedJob.source,
-        outputFile: selectedJob.result.path, start: selectedJob.result.start });
-      setFrames(images);
-    } catch (e) { setNotice(message(e)); }
+  const compare = () => {
+    if (!selectedJob?.result || !tools.ffmpeg || !tools.ffprobe) {
+      setNotice("Select a completed job and configure ffmpeg and ffprobe first."); return;
+    }
+    setComparison({ source: selectedJob.source, output: selectedJob.result.path, start: selectedJob.result.start });
   };
   const browseTool = async (key: keyof Tools) => {
     const path = await open({ multiple: false, filters: [{ name: "Executable", extensions: ["exe"] }] });
@@ -389,7 +388,7 @@ function App() {
           </Paper>
           <Stack direction="row" gap={1} flexWrap="wrap">
             <Button variant="outlined" startIcon={<PlayArrowIcon />} disabled={!selectedJob || busy} onClick={() => start(true)}>Preview clip</Button>
-            <Button variant="outlined" startIcon={<CompareIcon />} disabled={!selectedJob?.result} onClick={() => void compare()}>Compare frames</Button>
+            <Button variant="outlined" startIcon={<CompareIcon />} disabled={!selectedJob?.result} onClick={compare}>Compare frames</Button>
             <Button startIcon={<ContentCopyIcon />} disabled={!selectedJob} onClick={() => void copy()}>Copy command</Button>
           </Stack>
           <Paper variant="outlined" sx={panel}>
@@ -521,7 +520,7 @@ function App() {
           <Box sx={{ display: "flex", alignItems: "center", gap: 1.5 }}>
             <Box sx={{ width: 44, height: 44, display: "grid", placeItems: "center", bgcolor: colors.drop, color: "primary.main", borderRadius: 2 }}><MovieIcon /></Box>
             <Box><Typography fontWeight={750}>VSR Studio</Typography>
-              <Typography variant="caption" color="text.secondary">Rust edition · Version 2.2.0</Typography></Box>
+              <Typography variant="caption" color="text.secondary">Rust edition · Version 2.3.0</Typography></Box>
           </Box>
           <Typography variant="body2">A local desktop workspace for upscaling DRM-free videos with NVIDIA RTX Video Super Resolution and rigaya’s NVEncC.</Typography>
           <Divider />
@@ -562,10 +561,7 @@ function App() {
         <TextField label="MKV or MP4 path" value={editPath} onChange={e => setEditPath(e.target.value)} sx={{ mt: 1 }} /></Setting>
         <Button onClick={async () => { const p = await save({ defaultPath: editPath, filters: [{ name: "Video", extensions: ["mkv","mp4"] }] }); if (p) setEditPath(p); }}>Browse</Button></DialogContent>
       <DialogActions><Button onClick={() => setEdit(null)}>Cancel</Button><Button onClick={() => void editOutput()}>Apply</Button></DialogActions></Dialog>
-    <Dialog open={frames.length > 0} onClose={() => setFrames([])} fullWidth maxWidth="lg"><DialogTitle>Frame comparison</DialogTitle>
-      <DialogContent><Stack direction="row" spacing={2}>{frames.map((f,i) => <Box key={i} sx={{ flex: 1, minWidth: 0 }}>
-        <Typography color="text.secondary" variant="body2">{i ? "Output" : "Source"}</Typography><Box component="img" src={f} sx={{ width: "100%", borderRadius: 1 }} /></Box>)}</Stack></DialogContent>
-      <DialogActions><Button onClick={() => setFrames([])}>Close</Button></DialogActions></Dialog>
+    {comparison && <FrameCompare {...comparison} ffmpeg={tools.ffmpeg} ffprobe={tools.ffprobe} onClose={() => setComparison(null)} />}
     <Dialog open={!!notice} onClose={() => setNotice("")}><DialogContent><Alert severity="info">{notice}</Alert></DialogContent>
       <DialogActions><Button onClick={() => setNotice("")}>Close</Button></DialogActions></Dialog>
   </ThemeProvider>;

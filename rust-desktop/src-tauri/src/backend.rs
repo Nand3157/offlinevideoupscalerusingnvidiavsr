@@ -280,17 +280,70 @@ pub fn cancel_encode(state: State<'_, Runtime>) -> Result<()> {
     if let Some(child) = state.child.lock().map_err(err)?.as_mut() { child.kill().map_err(err)?; }
     Ok(())
 }
+fn rate(s: &str) -> Option<f64> {
+    let (a, b) = s.split_once('/')?;
+    let value = a.parse::<f64>().ok()? / b.parse::<f64>().ok()?;
+    if value.is_finite() && value > 0.0 { Some(value) } else { None }
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompareInfo { fps: f64, frames: u64, duration: f64, source_fps: f64, width: u64, height: u64 }
+fn probe_json(exe: &str, file: &str) -> Result<Value> {
+    let p = output(exe, &["-v","error","-show_streams","-show_format","-of","json",file])?;
+    if !p.status.success() { return Err(String::from_utf8_lossy(&p.stderr).into_owned()); }
+    serde_json::from_slice(&p.stdout).map_err(err)
+}
+fn video_stream(v: &Value) -> Result<&Value> {
+    v["streams"].as_array().and_then(|a| a.iter().find(|s| s["codec_type"] == "video"))
+        .ok_or_else(|| "No video stream found.".into())
+}
+fn stream_rate(v: &Value) -> Option<f64> {
+    rate(v["avg_frame_rate"].as_str().unwrap_or(""))
+        .or_else(|| rate(v["r_frame_rate"].as_str().unwrap_or("")))
+}
 #[tauri::command]
-pub async fn compare_frames(ffmpeg: String, source: String, output_file: String, start: f64) -> Result<Vec<String>> {
+pub async fn compare_info(ffprobe: String, source: String, output_file: String) -> Result<CompareInfo> {
     tauri::async_runtime::spawn_blocking(move || {
-        let mut frames = Vec::new();
-        for (file, time) in [(source, start), (output_file, 0.0)] {
-            let t = time.to_string();
-            let p = output(&ffmpeg, &["-v","error","-ss",&t,"-i",&file,"-frames:v","1","-vf","scale=960:-2","-f","image2pipe","-vcodec","png","-"])?;
-            if !p.status.success() || p.stdout.is_empty() { return Err(String::from_utf8_lossy(&p.stderr).into_owned()); }
-            frames.push(format!("data:image/png;base64,{}", STANDARD.encode(p.stdout)));
-        }
-        Ok(frames)
+        if !Path::new(&ffprobe).is_file() { return Err("Configure ffprobe for frame navigation.".into()); }
+        let src = probe_json(&ffprobe, &source)?;
+        let dst = probe_json(&ffprobe, &output_file)?;
+        let s = video_stream(&src)?;
+        let d = video_stream(&dst)?;
+        let fps = stream_rate(d).ok_or("Output frame rate is unavailable.")?;
+        let duration = d["duration"].as_str().or_else(|| dst["format"]["duration"].as_str())
+            .and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+        let frames = d["nb_frames"].as_str().and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or_else(|| (duration * fps).round() as u64).max(1);
+        Ok(CompareInfo { fps, frames, duration, source_fps: stream_rate(s).unwrap_or(fps),
+            width: d["width"].as_u64().unwrap_or(0), height: d["height"].as_u64().unwrap_or(0) })
+    }).await.map_err(err)?
+}
+#[tauri::command]
+pub async fn compare_frames(ffmpeg: String, source: String, output_file: String,
+                            source_time: f64, output_time: f64, max_width: u32) -> Result<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if !source_time.is_finite() || !output_time.is_finite() || source_time < 0.0 || output_time < 0.0 ||
+            ![0, 1920, 3840].contains(&max_width) { return Err("Invalid comparison position.".into()); }
+        let extract = |file: String, time: f64| -> Result<String> {
+            // A small backward bias avoids rounding just past a frame boundary.
+            let t = format!("{:.6}", (time - 0.0005).max(0.0));
+            let mut cmd = Command::new(&ffmpeg);
+            quiet(&mut cmd).args(["-v","error","-ss",&t,"-i",&file,"-frames:v","1"]);
+            if max_width > 0 {
+                cmd.args(["-vf", &format!("scale='min({},iw)':-2", max_width)]);
+            }
+            let p = cmd.args(["-f","image2pipe","-vcodec","png","-threads","1","-"]).output().map_err(err)?;
+            if !p.status.success() || p.stdout.is_empty() {
+                return Err(format!("Frame extraction failed at {t}s. {}", String::from_utf8_lossy(&p.stderr)));
+            }
+            Ok(format!("data:image/png;base64,{}", STANDARD.encode(p.stdout)))
+        };
+        thread::scope(|scope| {
+            let a = scope.spawn(|| extract(source, source_time));
+            let b = scope.spawn(|| extract(output_file, output_time));
+            Ok(vec![a.join().map_err(|_| "Source frame extraction failed.")??,
+                    b.join().map_err(|_| "Output frame extraction failed.")??])
+        })
     }).await.map_err(err)?
 }
 
@@ -449,5 +502,9 @@ mod tests {
         assert!(a.iter().any(|s| s == "--cbr"));
         assert!(a.iter().any(|s| s == "--audio-bitrate"));
         assert!(a.iter().any(|s| s == "--sub-copy"));
+    }
+    #[test] fn parses_fractional_frame_rates() {
+        assert!((rate("24000/1001").unwrap() - 23.976).abs() < 0.001);
+        assert!(rate("0/0").is_none());
     }
 }
