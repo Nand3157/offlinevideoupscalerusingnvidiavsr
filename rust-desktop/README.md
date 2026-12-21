@@ -1,6 +1,6 @@
 # VSR Studio for Rust
 
-Version 2.1.0 is the Windows desktop edition. Select the information icon in the app header for version, requirements and privacy details. The palette icon switches between Studio dark, Daylight, Graphite and Violet. The app remembers your selection.
+Version 2.2.0 is the Windows desktop edition. Select the information icon in the app header for version, requirements and privacy details. The palette icon switches between Studio dark, Daylight, Graphite and Violet. The app remembers your selection.
 
 ## What it does
 
@@ -12,11 +12,15 @@ Version 2.1.0 is the Windows desktop edition. Select the information icon in the
 
 ## Install
 
-Run `VSR-Studio-Rust-2.1.0-Setup.exe`, or extract the entire portable ZIP and run `VSR Studio.exe`. Keep the included `7zip` directory beside the portable executable.
+Run `VSR-Studio-Rust-2.2.0-Setup.exe`, or extract the entire portable ZIP and run `VSR Studio.exe`. Keep the included `7zip` directory beside the portable executable.
 
 Windows x64 and Microsoft Edge WebView2 Runtime are required. RTX VSR needs a compatible NVIDIA GPU and driver. Open Tool settings to download NVEncC or select an existing installation. Configure ffmpeg and ffprobe for frame comparison and metadata.
 
 ## Implementation
+
+Export settings include MKV and MP4 containers, aspect-ratio preservation or stretching, a VBR quality slider, bitrate VBR and CBR, HEVC and AV1, and 8-bit or 10-bit output. Advanced encoding exposes presets, multipass, adaptive quantization, lookahead, GOP length, subtitle and chapter copying. Select the information button beside a setting to read its help.
+
+Preserve aspect ratio fits the image within the requested bounds. The resulting dimensions can be smaller than the preset. Changing the container updates pending output paths. Subtitle and audio compatibility depends on the container.
 
 Rust manages local processes, file operations and downloads. Tauri hosts the React and Material UI interface. NVEncC performs the actual encoding, so changing the desktop runtime alone does not guarantee faster exports.
 

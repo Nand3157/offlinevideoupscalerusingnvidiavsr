@@ -2,7 +2,7 @@
 
 ## Rust and Material UI edition
 
-The [Rust desktop edition](rust-desktop/README.md) uses Tauri, React and Material UI. Windows builds are available as `VSR-Studio-Rust-2.1.0-Setup.exe` and `VSR-Studio-Rust-2.1.0-Portable.zip`. Select the palette icon to switch between Studio dark, Daylight, Graphite and Violet. Your choice is saved locally. The information icon shows version, requirements and privacy details. The original Python edition remains available below.
+The [Rust desktop edition](rust-desktop/README.md) uses Tauri, React and Material UI. Windows builds are available as `VSR-Studio-Rust-2.2.0-Setup.exe` and `VSR-Studio-Rust-2.2.0-Portable.zip`. Select the palette icon to switch between Studio dark, Daylight, Graphite and Violet. Your choice is saved locally. Export settings include aspect-ratio preservation, a VBR quality slider, MKV and MP4, and advanced encoding controls with contextual help. The information icon in the header shows version, requirements and privacy details. The original Python edition remains available below.
 
 NVEncC and the GPU determine video encoding throughput. The Rust edition changes the desktop application runtime.
 

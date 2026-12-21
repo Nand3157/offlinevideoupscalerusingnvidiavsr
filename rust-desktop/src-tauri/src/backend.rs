@@ -50,6 +50,9 @@ pub struct Options {
     pub width: u32, pub height: u32, pub algorithm: String, pub quality: u32,
     pub strength: f64, pub codec: String, pub cq: f64, pub maxrate: u32,
     pub audio: String, pub preserve: bool, pub preview: bool, pub start: f64, pub length: f64,
+    pub aspect: String, pub preset: String, pub rate_mode: String, pub bitrate: u32,
+    pub multipass: String, pub aq: bool, pub temporal_aq: bool, pub lookahead: u32,
+    pub gop: u32, pub depth: u32, pub audio_bitrate: u32, pub subtitles: bool, pub chapters: bool,
 }
 
 fn local_root() -> PathBuf {
@@ -135,19 +138,41 @@ fn args(source: &str, target: &str, o: &Options) -> Result<Vec<String>> {
     }
     if !["ngx-vsr","lanczos","npp_linear"].contains(&o.algorithm.as_str()) ||
         !["hevc","av1"].contains(&o.codec.as_str()) || !(1..=4).contains(&o.quality) ||
-        !(0.0..=1.0).contains(&o.strength) || !(1.0..=51.0).contains(&o.cq) {
+        !(0.0..=1.0).contains(&o.strength) || !(0.0..=if o.codec == "av1" { 63.0 } else { 51.0 }).contains(&o.cq) ||
+        !["fit","stretch"].contains(&o.aspect.as_str()) ||
+        !["P1","P2","P3","P4","P5","P6","P7"].contains(&o.preset.as_str()) ||
+        !["quality","vbr","cbr"].contains(&o.rate_mode.as_str()) ||
+        !["none","2pass-quarter","2pass-full"].contains(&o.multipass.as_str()) ||
+        ![8,10].contains(&o.depth) || o.lookahead > 32 || o.gop > 10000 ||
+        (o.rate_mode != "quality" && o.bitrate == 0) ||
+        (o.audio == "aac" && !(32..=1024).contains(&o.audio_bitrate)) {
         return Err("Invalid video settings.".into());
     }
     let resize = if o.algorithm == "ngx-vsr" {
         format!("algo=ngx-vsr,vsr-quality={},vsr-strength={}", o.quality, o.strength)
     } else { format!("algo={}", o.algorithm) };
+    let mut resolution = format!("{}x{}",o.width,o.height);
+    if o.aspect == "fit" { resolution.push_str(",preserve_aspect_ratio=decrease"); }
     let mut a = vec!["--avsw".into(),"-i".into(),source.into(),"--output-res".into(),
-        format!("{}x{}",o.width,o.height),"--vpp-resize".into(),resize,"-c".into(),o.codec.clone()];
-    if o.codec == "hevc" { a.extend(["--profile".into(),"main10".into()]); }
-    a.extend(["--output-depth".into(),"10".into(),"--vbr".into(),"0".into(),"--vbr-quality".into(),o.cq.to_string()]);
-    if o.maxrate > 0 { a.extend(["--max-bitrate".into(),o.maxrate.to_string()]); }
+        resolution,"--vpp-resize".into(),resize,"-c".into(),o.codec.clone(),
+        "--preset".into(),o.preset.clone()];
+    if o.codec == "hevc" { a.extend(["--profile".into(),if o.depth == 10 { "main10" } else { "main" }.into()]); }
+    a.extend(["--output-depth".into(),o.depth.to_string()]);
+    match o.rate_mode.as_str() {
+        "quality" => a.extend(["--vbr".into(),"0".into(),"--vbr-quality".into(),o.cq.to_string()]),
+        "vbr" => a.extend(["--vbr".into(),o.bitrate.to_string()]),
+        _ => a.extend(["--cbr".into(),o.bitrate.to_string()]),
+    }
+    if o.maxrate > 0 && o.rate_mode != "cbr" { a.extend(["--max-bitrate".into(),o.maxrate.to_string()]); }
+    if o.multipass != "none" { a.extend(["--multipass".into(),o.multipass.clone()]); }
+    if o.aq { a.push("--aq".into()); }
+    if o.temporal_aq { a.push("--aq-temporal".into()); }
+    if o.lookahead > 0 { a.extend(["--lookahead".into(),o.lookahead.to_string()]); }
+    if o.gop > 0 { a.extend(["--gop-len".into(),o.gop.to_string()]); }
     if o.audio == "copy" { a.push("--audio-copy".into()); }
-    else { a.extend(["--audio-codec".into(),"aac".into()]); }
+    else { a.extend(["--audio-codec".into(),"aac".into(),"--audio-bitrate".into(),o.audio_bitrate.to_string()]); }
+    if o.subtitles { a.push("--sub-copy".into()); }
+    if o.chapters { a.push("--chapter-copy".into()); }
     if o.preserve { a.extend(["--colorprim","auto","--transfer","auto","--colormatrix","auto","--max-cll","copy","--master-display","copy"].map(String::from)); }
     if o.preview {
         if !o.start.is_finite() || !o.length.is_finite() || o.start < 0.0 || o.length <= 0.0 { return Err("Invalid preview range.".into()); }
@@ -402,7 +427,9 @@ mod tests {
     fn options() -> Options {
         Options { width:3840, height:2160, algorithm:"ngx-vsr".into(), quality:4, strength:1.0,
             codec:"hevc".into(), cq:23.0, maxrate:0, audio:"copy".into(), preserve:true,
-            preview:false, start:0.0, length:20.0 }
+            preview:false, start:0.0, length:20.0, aspect:"fit".into(), preset:"P4".into(),
+            rate_mode:"quality".into(), bitrate:12000, multipass:"none".into(), aq:false,
+            temporal_aq:false, lookahead:0, gop:0, depth:10, audio_bitrate:192, subtitles:false, chapters:false }
     }
     #[test] fn command_contains_vsr() {
         let a = args("input video.mp4", "out.mkv", &options()).unwrap();
@@ -414,4 +441,13 @@ mod tests {
         assert!(args("in", "out", &o).is_err());
     }
     #[test] fn quotes_paths() { assert_eq!(quote("a b"), "\"a b\""); }
+    #[test] fn supports_advanced_rate_and_aspect() {
+        let mut o = options(); o.aspect = "stretch".into(); o.rate_mode = "cbr".into();
+        o.aq = true; o.audio = "aac".into(); o.subtitles = true;
+        let a = args("in", "out.mp4", &o).unwrap();
+        assert!(a.iter().any(|s| s == "3840x2160"));
+        assert!(a.iter().any(|s| s == "--cbr"));
+        assert!(a.iter().any(|s| s == "--audio-bitrate"));
+        assert!(a.iter().any(|s| s == "--sub-copy"));
+    }
 }

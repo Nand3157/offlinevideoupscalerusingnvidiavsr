@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import {
   Alert, AppBar, Box, Button, Chip, CircularProgress, Collapse, CssBaseline, Dialog,
   DialogActions, DialogContent, DialogTitle, Divider, FormControlLabel, IconButton,
-  LinearProgress, Menu, MenuItem, Paper, Slider, Stack, Switch, TextField, ThemeProvider,
+  Accordion, AccordionDetails, AccordionSummary, LinearProgress, Menu, MenuItem, Paper, Popover, Slider, Stack, Switch, TextField, ThemeProvider,
   Toolbar, Tooltip, Typography, createTheme,
 } from "@mui/material";
 import AddIcon from "@mui/icons-material/Add";
@@ -21,6 +21,7 @@ import DownloadIcon from "@mui/icons-material/Download";
 import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
 import PaletteOutlinedIcon from "@mui/icons-material/PaletteOutlined";
 import CheckIcon from "@mui/icons-material/Check";
+import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -31,6 +32,9 @@ type Options = {
   width: number; height: number; algorithm: string; quality: number; strength: number;
   codec: string; cq: number; maxrate: number; audio: string; preserve: boolean;
   preview: boolean; start: number; length: number;
+  aspect: string; preset: string; rateMode: string; bitrate: number; multipass: string;
+  aq: boolean; temporalAq: boolean; lookahead: number; gop: number; depth: number;
+  audioBitrate: number; subtitles: boolean; chapters: boolean;
 };
 type Job = { id: string; source: string; output: string; status: string; meta?: string;
   result?: { path: string; start: number }; command?: string };
@@ -69,14 +73,32 @@ function makeTheme(name: ThemeName) {
 }
 const initial: Options = { width: 3840, height: 2160, algorithm: "ngx-vsr", quality: 4,
   strength: 1, codec: "hevc", cq: 23, maxrate: 0, audio: "copy", preserve: true,
-  preview: false, start: 0, length: 20 };
+  preview: false, start: 0, length: 20, aspect: "fit", preset: "P4", rateMode: "quality",
+  bitrate: 12000, multipass: "none", aq: false, temporalAq: false, lookahead: 0, gop: 0,
+  depth: 10, audioBitrate: 192, subtitles: false, chapters: false };
 const emptyTools: Tools = { nvencc: "", ffmpeg: "", ffprobe: "" };
 const name = (p: string) => p.split(/[\\/]/).pop() || p;
-const outputFor = (p: string) => p.replace(/\.[^.\\/]+$/, "") + "_upscaled.mkv";
+const outputFor = (p: string, ext = "mkv") => p.replace(/\.[^.\\/]+$/, "") + "_upscaled." + ext;
 const previewFor = (p: string) => p.replace(/\.[^.\\/]+$/, "") + "_preview" + (p.match(/\.[^.\\/]+$/)?.[0] || ".mkv");
 const video = (p: string) => /\.(mp4|mkv|mov|webm)$/i.test(p);
 const message = (e: unknown) => String(e);
 const panel = { border: "1px solid", borderColor: "divider", borderRadius: 3, bgcolor: "background.paper" };
+
+function Setting({ label, help, children }: { label: string; help: string; children: React.ReactNode }) {
+  const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  return <Box>
+    <Stack direction="row" alignItems="center" spacing={0.5} sx={{ mb: 0.5 }}>
+      <Typography variant="body2" fontWeight={650}>{label}</Typography>
+      <IconButton size="small" aria-label={`About ${label}`} onClick={e => setAnchor(e.currentTarget)}><InfoOutlinedIcon sx={{ fontSize: 16 }} /></IconButton>
+    </Stack>
+    {children}
+    <Popover open={!!anchor} anchorEl={anchor} onClose={() => setAnchor(null)}
+      anchorOrigin={{ vertical: "bottom", horizontal: "left" }}>
+      <Box sx={{ p: 2, maxWidth: 300 }}><Typography fontWeight={700} variant="body2">{label}</Typography>
+        <Typography variant="body2" color="text.secondary">{help}</Typography></Box>
+    </Popover>
+  </Box>;
+}
 
 function App() {
   const [themeName, setThemeName] = useState<ThemeName>(savedTheme);
@@ -88,6 +110,9 @@ function App() {
   const [draft, setDraft] = useState<Tools>(emptyTools);
   const [options, setOptions] = useState<Options>(initial);
   const [resolution, setResolution] = useState("4K");
+  const [container, setContainer] = useState("mkv");
+  const containerRef = useRef(container);
+  useEffect(() => { containerRef.current = container; }, [container]);
   const [jobs, setJobs] = useState<Job[]>([]);
   const [selected, setSelected] = useState("");
   const [settings, setSettings] = useState(false);
@@ -139,7 +164,7 @@ function App() {
     updateJobs(old => {
       const known = new Set(old.map(j => j.source.toLowerCase()));
       const added = fresh.filter(p => !known.has(p.toLowerCase())).map(source => ({
-        id: crypto.randomUUID(), source, output: outputFor(source), status: "Queued",
+        id: crypto.randomUUID(), source, output: outputFor(source, containerRef.current), status: "Queued",
       }));
       if (added.length) setSelected(s => s || added[0].id);
       return [...old, ...added];
@@ -297,7 +322,12 @@ function App() {
     const dims: Record<string, number[]> = { "1080p": [1920,1080], "1440p": [2560,1440], "4K": [3840,2160] };
     if (dims[p]) setOptions(o => ({ ...o, width: dims[p][0], height: dims[p][1] }));
   };
-  const numeric = (label: string, key: "width" | "height" | "cq" | "maxrate" | "start" | "length", min: number, max: number) =>
+  const changeContainer = (ext: string) => {
+    setContainer(ext); containerRef.current = ext;
+    updateJobs(list => list.map(j => j.status === "Done" ? j : ({ ...j, output: j.output.replace(/\.[^.\\/]+$/, "") + "." + ext,
+      status: "Queued", result: undefined, command: undefined })));
+  };
+  const numeric = (label: string, key: "width" | "height" | "cq" | "maxrate" | "start" | "length" | "bitrate" | "lookahead" | "gop" | "audioBitrate", min: number, max: number) =>
     <TextField label={label} type="number" value={options[key]} slotProps={{ htmlInput: { min, max } }}
       onChange={e => {
         if (key === "width" || key === "height") setResolution("Custom");
@@ -372,29 +402,104 @@ function App() {
           <Stack spacing={2}>
             <Box><Typography variant="h6" fontWeight={750}>Export settings</Typography>
               <Typography variant="caption" color="text.secondary">Applied when a job starts</Typography></Box><Divider />
-            <TextField select label="Resolution" value={resolution} onChange={e => setPreset(e.target.value)}>
-              {["1080p","1440p","4K","Custom"].map(x => <MenuItem key={x} value={x}>{x}</MenuItem>)}</TextField>
-            <Stack direction="row" spacing={1}>{numeric("Width","width",2,16384)}{numeric("Height","height",2,16384)}</Stack>
-            <TextField select label="Resize filter" value={options.algorithm} onChange={e => change("algorithm",e.target.value)}>
-              <MenuItem value="ngx-vsr">RTX VSR</MenuItem><MenuItem value="lanczos">Lanczos</MenuItem><MenuItem value="npp_linear">NPP linear</MenuItem>
-            </TextField>
+            <Setting label="Container" help="Choose MKV or MP4 for new and pending jobs. Changing this updates their output extensions. MKV supports more subtitle and audio formats.">
+              <TextField select value={container} disabled={busy} onChange={e => changeContainer(e.target.value)}>
+                <MenuItem value="mkv">Matroska (.mkv)</MenuItem><MenuItem value="mp4">MP4 (.mp4)</MenuItem>
+              </TextField>
+            </Setting>
+            <Setting label="Resolution" help="Set the requested output dimensions. Custom lets you enter even pixel dimensions. With aspect preservation, the actual size may be smaller than these bounds.">
+              <TextField select value={resolution} onChange={e => setPreset(e.target.value)}>
+                {["1080p","1440p","4K","Custom"].map(x => <MenuItem key={x} value={x}>{x}</MenuItem>)}</TextField>
+              <Stack direction="row" spacing={1} mt={1}>{numeric("Width","width",2,16384)}{numeric("Height","height",2,16384)}</Stack>
+            </Setting>
+            <Setting label="Aspect ratio" help="Preserve fits the source inside the requested dimensions without stretching. The resulting dimensions can be smaller. Stretch uses the exact dimensions and may distort the image.">
+              <TextField select value={options.aspect} onChange={e => change("aspect", e.target.value)}>
+                <MenuItem value="fit">Preserve · fit inside</MenuItem><MenuItem value="stretch">Stretch to dimensions</MenuItem>
+              </TextField>
+            </Setting>
+            <Setting label="Resize filter" help="RTX VSR uses NVIDIA's AI enhancement. Lanczos and NPP linear are standard resizers useful for comparison or troubleshooting.">
+              <TextField select value={options.algorithm} onChange={e => change("algorithm",e.target.value)}>
+                <MenuItem value="ngx-vsr">RTX VSR</MenuItem><MenuItem value="lanczos">Lanczos</MenuItem><MenuItem value="npp_linear">NPP linear</MenuItem>
+              </TextField>
+            </Setting>
             {options.algorithm === "ngx-vsr" && <Box>
-              <Typography variant="body2">VSR quality · {options.quality}</Typography>
-              <Slider min={1} max={4} step={1} marks value={options.quality} onChange={(_, v) => change("quality",v as number)} />
-              <Typography variant="body2">Strength · {options.strength.toFixed(1)}</Typography>
-              <Slider min={0} max={1} step={0.1} value={options.strength} onChange={(_, v) => change("strength",v as number)} />
+              <Setting label={`VSR quality · ${options.quality}`} help="Levels 1–4 select the VSR quality model. Higher levels can require more GPU work.">
+                <Slider aria-label="VSR quality" min={1} max={4} step={1} marks value={options.quality} onChange={(_, v) => change("quality",v as number)} />
+              </Setting>
+              <Setting label={`Strength · ${options.strength.toFixed(1)}`} help="Controls the VSR enhancement strength from 0 to 1. Requires a compatible NVIDIA VFX runtime.">
+                <Slider aria-label="VSR strength" min={0} max={1} step={0.1} value={options.strength} onChange={(_, v) => change("strength",v as number)} />
+              </Setting>
             </Box>}
             <Divider />
-            <TextField select label="Codec" value={options.codec} onChange={e => change("codec",e.target.value)}>
-              <MenuItem value="hevc">HEVC 10-bit</MenuItem><MenuItem value="av1">AV1 10-bit</MenuItem>
-            </TextField>
-            <Stack direction="row" spacing={1}>{numeric("VBR quality","cq",1,51)}{numeric("Max kb/s","maxrate",0,200000)}</Stack>
-            <TextField select label="Audio" value={options.audio} onChange={e => change("audio",e.target.value)}>
-              <MenuItem value="copy">Copy streams</MenuItem><MenuItem value="aac">Encode AAC</MenuItem>
-            </TextField>
-            <FormControlLabel control={<Switch checked={options.preserve} onChange={e => change("preserve",e.target.checked)} />} label="Preserve HDR / color tags" />
-            <Divider /><Typography fontWeight={700} variant="body2">Preview clip</Typography>
-            <Stack direction="row" spacing={1}>{numeric("Start (s)","start",0,86400)}{numeric("Length (s)","length",1,120)}</Stack>
+            <Setting label="Video codec" help="HEVC is widely supported. AV1 encoding requires a GPU with AV1 NVENC support.">
+              <TextField select value={options.codec} onChange={e => setOptions(o => ({ ...o, codec: e.target.value, cq: Math.min(o.cq, e.target.value === "av1" ? 63 : 51) }))}>
+                <MenuItem value="hevc">HEVC</MenuItem><MenuItem value="av1">AV1</MenuItem>
+              </TextField>
+            </Setting>
+            <Setting label="Bit depth" help="10-bit provides more precision and is generally preferred for HDR. GPU support depends on the codec and device.">
+              <TextField select value={options.depth} onChange={e => change("depth",Number(e.target.value))}>
+                <MenuItem value={10}>10-bit</MenuItem><MenuItem value={8}>8-bit</MenuItem>
+              </TextField>
+            </Setting>
+            <Setting label="Rate control" help="Quality VBR targets a quality level. VBR targets an average bitrate. CBR targets a constant bitrate.">
+              <TextField select value={options.rateMode} onChange={e => change("rateMode",e.target.value)}>
+                <MenuItem value="quality">Quality VBR</MenuItem><MenuItem value="vbr">Bitrate VBR</MenuItem><MenuItem value="cbr">CBR</MenuItem>
+              </TextField>
+            </Setting>
+            {options.rateMode === "quality" ? <Setting label={`VBR quality · ${options.cq}`} help="Lower values generally give higher quality and larger files. Zero lets NVEncC choose automatically.">
+              <Slider aria-label="VBR quality" valueLabelDisplay="auto" min={0} max={options.codec === "av1" ? 63 : 51} step={0.5}
+                value={options.cq} onChange={(_, v) => change("cq",v as number)} />
+              <Stack direction="row" justifyContent="space-between"><Typography variant="caption">Higher quality</Typography><Typography variant="caption">Smaller file</Typography></Stack>
+            </Setting> : <Setting label="Target bitrate" help="Average or constant video bitrate in kilobits per second.">
+              {numeric("kb/s","bitrate",1,200000)}
+            </Setting>}
+            {options.rateMode !== "cbr" && <Setting label="Maximum bitrate" help="Cap the video bitrate in kb/s. Zero uses the encoder default.">
+              {numeric("kb/s","maxrate",0,200000)}
+            </Setting>}
+            <Setting label="Audio" help="Copy preserves original audio. AAC re-encoding can improve compatibility with MP4.">
+              <TextField select value={options.audio} onChange={e => change("audio",e.target.value)}>
+                <MenuItem value="copy">Copy streams</MenuItem><MenuItem value="aac">Encode AAC</MenuItem>
+              </TextField>
+            </Setting>
+            {options.audio === "aac" && <Setting label="Audio bitrate" help="AAC bitrate in kb/s for each encoded audio track.">
+              {numeric("kb/s","audioBitrate",32,1024)}
+            </Setting>}
+            <Setting label="HDR and color" help="Copy source color tags and static HDR metadata when supported. This does not convert SDR to HDR.">
+              <FormControlLabel control={<Switch checked={options.preserve} onChange={e => change("preserve",e.target.checked)} />} label="Preserve metadata" />
+            </Setting>
+            <Accordion disableGutters><AccordionSummary expandIcon={<ExpandMoreIcon />}><Typography fontWeight={700}>Advanced encoding</Typography></AccordionSummary>
+              <AccordionDetails><Stack spacing={2}>
+                <Setting label="Encoder preset" help="P1 favors speed. P7 favors quality and can take longer. P4 is the default.">
+                  <TextField select value={options.preset} onChange={e => change("preset",e.target.value)}>
+                    {["P1","P2","P3","P4","P5","P6","P7"].map(p => <MenuItem key={p} value={p}>{p}</MenuItem>)}
+                  </TextField>
+                </Setting>
+                <Setting label="Multipass" help="Two-pass modes collect additional frame statistics. Full resolution is slower.">
+                  <TextField select value={options.multipass} onChange={e => change("multipass",e.target.value)}>
+                    <MenuItem value="none">One pass</MenuItem><MenuItem value="2pass-quarter">Two pass · quarter</MenuItem><MenuItem value="2pass-full">Two pass · full</MenuItem>
+                  </TextField>
+                </Setting>
+                <Setting label="Adaptive quantization" help="Spatial AQ adjusts bit allocation within a frame. Temporal AQ adjusts it across frames. Availability depends on the GPU.">
+                  <FormControlLabel control={<Switch checked={options.aq} onChange={e => change("aq",e.target.checked)} />} label="Spatial AQ" />
+                  <FormControlLabel control={<Switch checked={options.temporalAq} onChange={e => change("temporalAq",e.target.checked)} />} label="Temporal AQ" />
+                </Setting>
+                <Setting label="Lookahead" help="Number of future frames used for adaptive decisions, from 0 to 32. Zero leaves the encoder default.">
+                  {numeric("Frames","lookahead",0,32)}
+                </Setting>
+                <Setting label="GOP length" help="Maximum group-of-pictures length in frames. Zero leaves the encoder default.">
+                  {numeric("Frames","gop",0,10000)}
+                </Setting>
+                <Setting label="Subtitles" help="Copy supported subtitle tracks. MP4 may reject some subtitle formats; use MKV if needed.">
+                  <FormControlLabel control={<Switch checked={options.subtitles} onChange={e => change("subtitles",e.target.checked)} />} label="Copy subtitles" />
+                </Setting>
+                <Setting label="Chapters" help="Copy source chapters when the output container supports them.">
+                  <FormControlLabel control={<Switch checked={options.chapters} onChange={e => change("chapters",e.target.checked)} />} label="Copy chapters" />
+                </Setting>
+              </Stack></AccordionDetails>
+            </Accordion>
+            <Setting label="Preview clip" help="Set the start time and duration for a short test export. Seeking may land on a nearby keyframe.">
+              <Stack direction="row" spacing={1}>{numeric("Start (s)","start",0,86400)}{numeric("Length (s)","length",1,120)}</Stack>
+            </Setting>
             <Typography variant="caption" color="text.secondary">AV1 requires a compatible GPU. HDR metadata support depends on the source and encoder.</Typography>
           </Stack>
         </Paper>
@@ -416,7 +521,7 @@ function App() {
           <Box sx={{ display: "flex", alignItems: "center", gap: 1.5 }}>
             <Box sx={{ width: 44, height: 44, display: "grid", placeItems: "center", bgcolor: colors.drop, color: "primary.main", borderRadius: 2 }}><MovieIcon /></Box>
             <Box><Typography fontWeight={750}>VSR Studio</Typography>
-              <Typography variant="caption" color="text.secondary">Rust edition · Version 2.1.0</Typography></Box>
+              <Typography variant="caption" color="text.secondary">Rust edition · Version 2.2.0</Typography></Box>
           </Box>
           <Typography variant="body2">A local desktop workspace for upscaling DRM-free videos with NVIDIA RTX Video Super Resolution and rigaya’s NVEncC.</Typography>
           <Divider />
@@ -431,9 +536,14 @@ function App() {
     <Dialog open={settings} onClose={() => { if (download === null) setSettings(false); }} fullWidth maxWidth="sm">
       <DialogTitle>Local tool settings</DialogTitle><DialogContent>
         <Stack spacing={2} sx={{ pt: 1 }}>
-          {(["nvencc","ffmpeg","ffprobe"] as const).map(k => <Stack key={k} direction="row" spacing={1}>
-            <TextField label={k === "nvencc" ? "NVEncC executable" : k} value={draft[k]} onChange={e => setDraft(d => ({ ...d, [k]: e.target.value }))} />
-            <Button onClick={() => void browseTool(k)}>Browse</Button></Stack>)}
+          {(["nvencc","ffmpeg","ffprobe"] as const).map(k => <Setting key={k} label={k === "nvencc" ? "NVEncC executable" : k}
+            help={k === "nvencc" ? "Path to NVEncC64.exe. Download the official release or browse to an existing installation." :
+              k === "ffmpeg" ? "Path to ffmpeg.exe, used to extract comparison frames." : "Path to ffprobe.exe, used to read video metadata."}>
+            <Stack direction="row" spacing={1}>
+              <TextField value={draft[k]} onChange={e => setDraft(d => ({ ...d, [k]: e.target.value }))} />
+              <Button onClick={() => void browseTool(k)}>Browse</Button>
+            </Stack>
+          </Setting>)}
           <Stack direction="row" spacing={1}><Button variant="outlined" startIcon={<DownloadIcon />} disabled={checking || download !== null} onClick={() => void findRelease()}>Download official NVEncC</Button>
             <Button disabled={checking || download !== null} onClick={() => void check()}>Run checks</Button></Stack>
           {checking && <CircularProgress size={22} />}
@@ -448,7 +558,8 @@ function App() {
       <DialogContent>Download the official x64 archive ({Math.round((release?.size || 0)/1048576)} MiB) from GitHub and verify its SHA-256 checksum.</DialogContent>
       <DialogActions><Button onClick={() => setRelease(null)}>Cancel</Button><Button variant="contained" onClick={() => void doDownload()}>Download</Button></DialogActions></Dialog>
     <Dialog open={!!edit} onClose={() => setEdit(null)} fullWidth maxWidth="sm"><DialogTitle>Output path</DialogTitle>
-      <DialogContent><TextField label="MKV or MP4 path" value={editPath} onChange={e => setEditPath(e.target.value)} sx={{ mt: 1 }} />
+      <DialogContent><Setting label="Output file" help="Choose a new MKV or MP4 filename. Existing files are never overwritten.">
+        <TextField label="MKV or MP4 path" value={editPath} onChange={e => setEditPath(e.target.value)} sx={{ mt: 1 }} /></Setting>
         <Button onClick={async () => { const p = await save({ defaultPath: editPath, filters: [{ name: "Video", extensions: ["mkv","mp4"] }] }); if (p) setEditPath(p); }}>Browse</Button></DialogContent>
       <DialogActions><Button onClick={() => setEdit(null)}>Cancel</Button><Button onClick={() => void editOutput()}>Apply</Button></DialogActions></Dialog>
     <Dialog open={frames.length > 0} onClose={() => setFrames([])} fullWidth maxWidth="lg"><DialogTitle>Frame comparison</DialogTitle>
