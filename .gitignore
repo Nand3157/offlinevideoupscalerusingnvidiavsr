@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.partial.*
+tools/
+build/
+installer-output/
+VSR-Studio-Setup.exe
+*.spec
