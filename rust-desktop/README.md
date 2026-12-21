@@ -1,6 +1,6 @@
 # VSR Studio for Rust
 
-Version 2.5.0 is the Windows desktop edition. Select the information icon in the app header for version, requirements and privacy details. The palette icon switches between Studio dark, Daylight, Graphite and Violet. The app remembers your selection.
+Version 2.5.1 is the Windows desktop edition. Select the information icon in the app header for version, requirements and privacy details. The palette icon switches between Studio dark, Daylight, Graphite and Violet. The app remembers your selection.
 
 ## What it does
 
@@ -12,7 +12,7 @@ Version 2.5.0 is the Windows desktop edition. Select the information icon in the
 
 ## Install
 
-Run `VSR-Studio-Rust-2.5.0-Setup.exe`, or extract the entire portable ZIP and run `VSR Studio.exe`. Keep the included `7zip` directory beside the portable executable.
+Run `VSR-Studio-Rust-2.5.1-Setup.exe`, or extract the entire portable ZIP and run `VSR Studio.exe`. Keep the included `7zip` directory beside the portable executable.
 
 Windows x64 and Microsoft Edge WebView2 Runtime are required. RTX VSR needs a compatible NVIDIA GPU and driver. Open Tool settings to download NVEncC or select an existing installation. Configure ffmpeg and ffprobe for frame comparison and metadata.
 
@@ -53,6 +53,10 @@ The comparison viewer requires ffmpeg and ffprobe. It offers side-by-side, wipe,
 Open Export & performance for the GPU dashboard, source-based recommendations, estimated output size, reusable JSON presets, local export history and a VSR benchmark. Benchmarking runs four short temporary exports at quality levels 1–4 and removes the clips afterward. GPU telemetry requires `nvidia-smi`. Quality-mode size estimates are heuristic and depend on video content.
 
 ## Video quality
+
+The default profile uses HEVC 10-bit, Quality VBR 18, P6, spatial AQ and a 16-frame lookahead. RTX VSR strength starts at 0.7. Quick quality profile offers Natural, Maximum detail, Gentle VSR and Faster preview settings. Profiles disable denoising and debanding to preserve texture. Existing scene zones retain their own quality values. Higher encoding quality can increase file size and processing time.
+
+If the result looks overprocessed, try Gentle VSR and compare a short preview at the same frame. If motion shows compression artifacts, try Maximum detail or lower the VBR quality value. Source compression, scaling ratio and display HDR handling can also affect appearance.
 
 The Video quality filters section exposes BWDIF deinterlacing, HQDN3D noise reduction and NVEncC debanding. Automatic deinterlacing uses interlaced frame flags. Explicit field order processes every frame. Strong filters can remove fine detail.
 

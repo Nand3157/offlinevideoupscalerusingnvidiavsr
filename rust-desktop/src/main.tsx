@@ -68,9 +68,9 @@ function makeTheme(name: ThemeName) {
   });
 }
 const initial: Options = { width: 3840, height: 2160, algorithm: "ngx-vsr", quality: 4,
-  strength: 1, codec: "hevc", cq: 23, maxrate: 0, audio: "copy", preserve: true,
-  preview: false, start: 0, length: 20, aspect: "fit", preset: "P4", rateMode: "quality",
-  bitrate: 12000, multipass: "none", aq: false, temporalAq: false, lookahead: 0, gop: 0,
+  strength: 0.7, codec: "hevc", cq: 18, maxrate: 0, audio: "copy", preserve: true,
+  preview: false, start: 0, length: 20, aspect: "fit", preset: "P6", rateMode: "quality",
+  bitrate: 12000, multipass: "none", aq: true, temporalAq: false, lookahead: 16, gop: 0,
   depth: 10, audioBitrate: 192, subtitles: false, chapters: false,
   deinterlace: "off", denoise: 0, deband: 0, scenes: [] };
 const emptyTools: Tools = { nvencc: "", ffmpeg: "", ffprobe: "" };
@@ -150,6 +150,16 @@ function App() {
     }).catch(e => setNotice(message(e)));
   }, []);
   const change = <K extends keyof Options>(key: K, value: Options[K]) => setOptions(o => ({ ...o, [key]: value }));
+  const qualityProfile = (profile: string) => {
+    const profiles: Record<string, Partial<Options>> = {
+      natural: { strength: 0.7, cq: 18, preset: "P6", aq: true, lookahead: 16 },
+      detail: { strength: 1, cq: 16, preset: "P7", aq: true, lookahead: 24 },
+      gentle: { strength: 0.4, cq: 18, preset: "P6", aq: true, lookahead: 16 },
+      fast: { strength: 0.7, cq: 21, preset: "P4", aq: false, lookahead: 0 }
+    };
+    if (profiles[profile]) setOptions(o => ({ ...o, ...profiles[profile], algorithm: "ngx-vsr",
+      quality: 4, rateMode: "quality", maxrate: 0, temporalAq: false, denoise: 0, deband: 0 }));
+  };
   const add = useCallback(async (paths: string[]) => {
     const expanded: string[] = [];
     for (const p of paths) {
@@ -407,6 +417,13 @@ function App() {
           <Stack spacing={2}>
             <Box><Typography variant="h6" fontWeight={750}>Export settings</Typography>
               <Typography variant="caption" color="text.secondary">Applied when a job starts</Typography></Box><Divider />
+            <Setting label="Quick quality profile" help="Natural reduces VSR strength for a gentler look. Detail uses stronger enhancement and higher encoding quality. Profiles disable noise reduction and debanding. Existing scene zones retain their own quality values. Try a short preview first.">
+              <TextField select value="" onChange={e => qualityProfile(e.target.value)}>
+                <MenuItem value="">Choose a profile</MenuItem>
+                <MenuItem value="natural">Natural quality</MenuItem><MenuItem value="detail">Maximum detail</MenuItem>
+                <MenuItem value="gentle">Gentle VSR</MenuItem><MenuItem value="fast">Faster preview</MenuItem>
+              </TextField>
+            </Setting>
             <Setting label="Container" help="Choose MKV or MP4 for new and pending jobs. Changing this updates their output extensions. MKV supports more subtitle and audio formats.">
               <TextField select value={container} disabled={busy} onChange={e => changeContainer(e.target.value)}>
                 <MenuItem value="mkv">Matroska (.mkv)</MenuItem><MenuItem value="mp4">MP4 (.mp4)</MenuItem>
@@ -547,7 +564,7 @@ function App() {
           <Box sx={{ display: "flex", alignItems: "center", gap: 1.5 }}>
             <Box sx={{ width: 44, height: 44, display: "grid", placeItems: "center", bgcolor: colors.drop, color: "primary.main", borderRadius: 2 }}><MovieIcon /></Box>
             <Box><Typography fontWeight={750}>VSR Studio</Typography>
-              <Typography variant="caption" color="text.secondary">Rust edition · Version 2.5.0</Typography></Box>
+              <Typography variant="caption" color="text.secondary">Rust edition · Version 2.5.1</Typography></Box>
           </Box>
           <Typography variant="body2">A local desktop workspace for upscaling DRM-free videos with NVIDIA RTX Video Super Resolution and rigaya’s NVEncC.</Typography>
           <Divider />

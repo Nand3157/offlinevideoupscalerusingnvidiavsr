@@ -217,7 +217,8 @@ fn args(source: &str, target: &str, o: &Options) -> Result<Vec<String>> {
     else { a.extend(["--audio-codec".into(),"aac".into(),"--audio-bitrate".into(),o.audio_bitrate.to_string()]); }
     if o.subtitles { a.push("--sub-copy".into()); }
     if o.chapters { a.push("--chapter-copy".into()); }
-    if o.preserve { a.extend(["--colorprim","auto","--transfer","auto","--colormatrix","auto","--max-cll","copy","--master-display","copy"].map(String::from)); }
+    if o.preserve { a.extend(["--colorprim","auto","--transfer","auto","--colormatrix","auto",
+        "--colorrange","auto","--chromaloc","auto","--max-cll","copy","--master-display","copy"].map(String::from)); }
     if o.preview {
         if !o.start.is_finite() || !o.length.is_finite() || o.start < 0.0 || o.length <= 0.0 { return Err("Invalid preview range.".into()); }
         a.extend(["--seek".into(),o.start.to_string(),"--seekto".into(),(o.start+o.length).to_string()]);
@@ -472,11 +473,12 @@ pub async fn recommend_settings(ffprobe: String, source: String, mut options: Op
         let target = if height <= 540 { (1920,1080) } else if height <= 720 { (2560,1440) } else { (3840,2160) };
         options.width = target.0; options.height = target.1; options.aspect = "fit".into();
         options.codec = "hevc".into(); options.depth = 10;
-        options.preset = if (memory > 0 && memory < 8192) || fps > 60.0 { "P3" }
-            else if memory >= 12288 { "P5" } else { "P4" }.into();
-        options.rate_mode = "quality".into(); options.cq = 23.0; options.maxrate = 0;
+        options.preset = if (memory > 0 && memory < 8192) || fps > 60.0 { "P4" }
+            else if memory >= 12288 { "P6" } else { "P5" }.into();
+        options.rate_mode = "quality".into(); options.cq = 18.0; options.maxrate = 0;
+        options.aq = true; options.lookahead = 16;
         options.preview = false;
-        let reason = format!("Source {width}×{height} at {fps:.2} fps. GPU: {}. Uses HEVC 10-bit, {} and quality VBR 23 with aspect preservation. This is a starting point; benchmark before a long export.",
+        let reason = format!("Source {width}×{height} at {fps:.2} fps. GPU: {}. Uses HEVC 10-bit, {}, spatial AQ and quality VBR 18 with aspect preservation. This is a starting point; benchmark before a long export.",
             if gpu.is_empty() { "unavailable" } else { &gpu }, options.preset);
         Ok(Recommendation { options, duration, audio_kbps, reason })
     }).await.map_err(err)?

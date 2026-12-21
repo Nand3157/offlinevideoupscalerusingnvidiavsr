@@ -2,7 +2,7 @@
 
 ## Rust and Material UI edition
 
-The [Rust desktop edition](rust-desktop/README.md) uses Tauri, React and Material UI. Windows builds are available as `VSR-Studio-Rust-2.5.0-Setup.exe` and `VSR-Studio-Rust-2.5.0-Portable.zip`. Video quality analysis adds scene detection, per-scene quality, deinterlacing, denoising, debanding and SSIM/PSNR. The comparison viewer includes synchronized zoomable playback. Export & performance includes GPU telemetry, recommendations, size estimates, presets, history and VSR benchmarking. The comparison viewer supports fullscreen, side-by-side and wipe views. The original Python edition remains available below.
+The [Rust desktop edition](rust-desktop/README.md) uses Tauri, React and Material UI. Windows builds are available as `VSR-Studio-Rust-2.5.1-Setup.exe` and `VSR-Studio-Rust-2.5.1-Portable.zip`. Video quality analysis adds scene detection, per-scene quality, deinterlacing, denoising, debanding and SSIM/PSNR. The comparison viewer includes synchronized zoomable playback. Export & performance includes GPU telemetry, recommendations, size estimates, presets, history and VSR benchmarking. The comparison viewer supports fullscreen, side-by-side and wipe views. The original Python edition remains available below.
 
 NVEncC and the GPU determine video encoding throughput. The Rust edition changes the desktop application runtime.
 
