@@ -4,7 +4,10 @@ import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import shutil
+import subprocess
+import sys
 import tempfile
+import time
 import urllib.request
 
 
@@ -38,8 +41,53 @@ def tools_root():
     return Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "VSR Studio" / "tools"
 
 
+def extractor():
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    exe = base / "vendor" / "7zip" / "7z.exe"
+    if not exe.is_file():
+        raise RuntimeError("The bundled 7-Zip extractor is missing. Reinstall VSR Studio.")
+    return exe
+
+
+def extract_archive(archive, unpack, cancelled):
+    exe = extractor()
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    listing = subprocess.run([str(exe), "l", "-slt", "-sccUTF-8", str(archive)],
+                             capture_output=True, encoding="utf-8", errors="replace",
+                             creationflags=flags, timeout=60)
+    if listing.returncode:
+        raise RuntimeError("Cannot inspect archive: " + (listing.stderr or listing.stdout)[-2000:])
+    members = listing.stdout.partition("----------")[2]
+    if not members:
+        raise RuntimeError("The archive contains no entries.")
+    for line in members.splitlines():
+        if line.startswith(("Symbolic Link = ", "Hard Link = ", "Reparse = ")):
+            raise RuntimeError("Archive links are not allowed.")
+        if line.startswith("Path = "):
+            name = line[7:].replace("\\", "/")
+            if PurePosixPath(name).is_absolute() or PureWindowsPath(name).drive or ".." in PurePosixPath(name).parts:
+                raise RuntimeError("Unsafe archive path.")
+    log_path = archive.parent / "extract.log"
+    with log_path.open("wb") as log:
+        process = subprocess.Popen([str(exe), "x", str(archive), "-o" + str(unpack), "-y",
+                                    "-bd", "-sccUTF-8"], stdout=log, stderr=subprocess.STDOUT,
+                                   creationflags=flags)
+        try:
+            while process.poll() is None:
+                if cancelled():
+                    process.terminate()
+                    process.wait()
+                    raise RuntimeError("Installation cancelled.")
+                time.sleep(0.1)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+    if process.returncode:
+        raise RuntimeError("7-Zip extraction failed: " + log_path.read_text(encoding="utf-8", errors="replace")[-2000:])
+
+
 def install(asset, progress=lambda value: None, cancelled=lambda: False):
-    import py7zr
     root = tools_root()
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="nvencc-", dir=root) as temp:
@@ -60,13 +108,7 @@ def install(asset, progress=lambda value: None, cancelled=lambda: False):
             raise RuntimeError("Download cancelled.")
         unpack = Path(temp) / "unpacked"
         progress(-1)
-        with py7zr.SevenZipFile(archive, mode="r") as z:
-            for name in z.getnames():
-                normalized = name.replace("\\", "/")
-                if (PurePosixPath(normalized).is_absolute() or PureWindowsPath(name).drive
-                        or ".." in PurePosixPath(normalized).parts):
-                    raise RuntimeError("Unsafe archive path.")
-            z.extractall(path=unpack)
+        extract_archive(archive, unpack, cancelled)
         executables = list(unpack.rglob("NVEncC64.exe"))
         if len(executables) != 1:
             raise RuntimeError("Archive does not contain exactly one NVEncC64.exe.")
