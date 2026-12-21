@@ -19,7 +19,8 @@ fn main() {
             , backend::gpu_stats, backend::recommend_settings, backend::load_presets,
             backend::save_preset, backend::delete_preset, backend::import_preset, backend::export_preset,
             backend::load_history, backend::clear_history, backend::run_benchmark, backend::cancel_benchmark,
-            backend::detect_scenes, backend::quality_metrics, backend::comparison_playback
+            backend::detect_scenes, backend::quality_metrics, backend::comparison_playback,
+            backend::is_tool_setup, backend::finish_tool_setup, backend::download_ffmpeg
         ])
         .run(tauri::generate_context!())
         .expect("failed to run VSR Studio");

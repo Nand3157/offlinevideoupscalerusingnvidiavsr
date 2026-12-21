@@ -1,6 +1,6 @@
 # VSR Studio for Rust
 
-Version 2.5.1 is the Windows desktop edition. Select the information icon in the app header for version, requirements and privacy details. The palette icon switches between Studio dark, Daylight, Graphite and Violet. The app remembers your selection.
+Version 2.6.0 is the Windows desktop edition. Select the information icon in the app header for version, requirements and privacy details. The palette icon switches between Studio dark, Daylight, Graphite and Violet. The app remembers your selection.
 
 ## What it does
 
@@ -12,9 +12,11 @@ Version 2.5.1 is the Windows desktop edition. Select the information icon in the
 
 ## Install
 
-Run `VSR-Studio-Rust-2.5.1-Setup.exe`, or extract the entire portable ZIP and run `VSR Studio.exe`. Keep the included `7zip` directory beside the portable executable.
+Run `VSR-Studio-Rust-2.6.0-Setup.exe`, or extract the entire portable ZIP and run `VSR Studio.exe`. Keep the included `7zip` directory beside the portable executable.
 
 Windows x64 and Microsoft Edge WebView2 Runtime are required. RTX VSR needs a compatible NVIDIA GPU and driver. Open Tool settings to download NVEncC or select an existing installation. Configure ffmpeg and ffprobe for frame comparison and metadata.
+
+The Windows installer offers an optional local tool setup window after installing the app. Select NVEncC and/or the FFmpeg Essentials bundle, which includes ffprobe. Existing configured paths are detected and left unchanged unless selected. Downloads require internet access and are stored under the current user's Local AppData. Silent installations skip the prompt. You can also download tools later from Tool settings.
 
 ## Implementation
 

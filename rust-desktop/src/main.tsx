@@ -29,6 +29,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import FrameCompare from "./FrameCompare";
 import PerformancePanel from "./PerformancePanel";
 import QualityPanel from "./QualityPanel";
+import ToolSetup from "./ToolSetup";
 import type { Options } from "./types";
 
 type Tools = { nvencc: string; ffmpeg: string; ffprobe: string };
@@ -320,6 +321,14 @@ function App() {
       setReport("NVEncC installed at\n" + path);
     } catch (e) { setReport(message(e)); } finally { setDownload(null); }
   };
+  const doDownloadFfmpeg = async () => {
+    setDownload(-1); setReport("");
+    try {
+      const [ffmpeg, ffprobe] = await invoke<[string,string]>("download_ffmpeg");
+      setDraft(d => ({ ...d, ffmpeg, ffprobe }));
+      setReport("FFmpeg and ffprobe downloaded. Save paths to use them.");
+    } catch (e) { setReport(message(e)); } finally { setDownload(null); }
+  };
   const editOutput = async () => {
     if (!edit || !editPath.trim()) return;
     updateJob(edit.id, { output: editPath.trim(), status: "Queued", result: undefined, command: undefined });
@@ -564,7 +573,7 @@ function App() {
           <Box sx={{ display: "flex", alignItems: "center", gap: 1.5 }}>
             <Box sx={{ width: 44, height: 44, display: "grid", placeItems: "center", bgcolor: colors.drop, color: "primary.main", borderRadius: 2 }}><MovieIcon /></Box>
             <Box><Typography fontWeight={750}>VSR Studio</Typography>
-              <Typography variant="caption" color="text.secondary">Rust edition · Version 2.5.1</Typography></Box>
+              <Typography variant="caption" color="text.secondary">Rust edition · Version 2.6.0</Typography></Box>
           </Box>
           <Typography variant="body2">A local desktop workspace for upscaling DRM-free videos with NVIDIA RTX Video Super Resolution and rigaya’s NVEncC.</Typography>
           <Divider />
@@ -589,6 +598,7 @@ function App() {
           </Setting>)}
           <Stack direction="row" spacing={1}><Button variant="outlined" startIcon={<DownloadIcon />} disabled={checking || download !== null} onClick={() => void findRelease()}>Download official NVEncC</Button>
             <Button disabled={checking || download !== null} onClick={() => void check()}>Run checks</Button></Stack>
+          <Button variant="outlined" startIcon={<DownloadIcon />} disabled={checking || download !== null} onClick={() => void doDownloadFfmpeg()}>Download FFmpeg and ffprobe</Button>
           {checking && <CircularProgress size={22} />}
           {download !== null && <><LinearProgress variant={download < 0 ? "indeterminate" : "determinate"} value={Math.max(0,download)} />
             <Button onClick={() => void invoke("cancel_download")}>Cancel download</Button></>}
@@ -621,4 +631,9 @@ function App() {
   </ThemeProvider>;
 }
 
-createRoot(document.getElementById("root")!).render(<App />);
+function Root() {
+  const [setup, setSetup] = useState<boolean | null>(null);
+  useEffect(() => { void invoke<boolean>("is_tool_setup").then(setSetup).catch(() => setSetup(false)); }, []);
+  return setup === null ? null : setup ? <ToolSetup /> : <App />;
+}
+createRoot(document.getElementById("root")!).render(<Root />);

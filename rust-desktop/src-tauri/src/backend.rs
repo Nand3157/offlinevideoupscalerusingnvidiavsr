@@ -91,7 +91,12 @@ fn config_file() -> PathBuf { local_root().join("tools.json") }
 #[tauri::command]
 pub fn load_tools() -> Tools {
     if let Ok(bytes) = fs::read(config_file()) {
-        if let Ok(t) = serde_json::from_slice(&bytes) { return t; }
+        if let Ok(mut t) = serde_json::from_slice::<Tools>(&bytes) {
+            for (path, name) in [(&mut t.nvencc, "NVEncC64.exe"), (&mut t.ffmpeg, "ffmpeg.exe"), (&mut t.ffprobe, "ffprobe.exe")] {
+                if !Path::new(path).is_file() { *path = find_tool(name); }
+            }
+            return t;
+        }
     }
     Tools { nvencc: find_tool("NVEncC64.exe"), ffmpeg: find_tool("ffmpeg.exe"), ffprobe: find_tool("ffprobe.exe") }
 }
@@ -882,6 +887,94 @@ pub async fn download_nvencc(app: AppHandle) -> Result<String> {
 }
 #[tauri::command]
 pub fn cancel_download(state: State<'_, Runtime>) { state.download_cancel.store(true, Ordering::SeqCst); }
+
+#[tauri::command]
+pub fn is_tool_setup() -> bool { env::args().any(|a| a == "--setup-tools") }
+
+#[tauri::command]
+pub fn finish_tool_setup(app: AppHandle) {
+    if is_tool_setup() { app.exit(0); }
+}
+
+fn download_ffmpeg_bundle(app: &AppHandle) -> Result<(String, String)> {
+    let state = app.state::<Runtime>();
+    let client = reqwest::blocking::Client::builder().user_agent("VSR-Studio")
+        .timeout(Duration::from_secs(900)).build().map_err(err)?;
+    let base = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.7z";
+    let checksum = client.get(format!("{base}.sha256")).send().map_err(err)?
+        .error_for_status().map_err(err)?.text().map_err(err)?;
+    let expected = checksum.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("FFmpeg checksum is invalid.".into());
+    }
+    let root = local_root().join("tools");
+    fs::create_dir_all(&root).map_err(err)?;
+    let temp = tempfile::Builder::new().prefix("ffmpeg-").tempdir_in(&root).map_err(err)?;
+    let archive = temp.path().join("release.7z");
+    let mut response = client.get(base).send().map_err(err)?.error_for_status().map_err(err)?;
+    let size = response.content_length().unwrap_or(0);
+    let mut file = fs::File::create(&archive).map_err(err)?;
+    let mut hash = Sha256::new();
+    let mut count = 0u64;
+    let mut buf = [0u8; 1024 * 1024];
+    loop {
+        if state.download_cancel.load(Ordering::SeqCst) { return Err("Download cancelled.".into()); }
+        let n = response.read(&mut buf).map_err(err)?;
+        if n == 0 { break; }
+        count += n as u64;
+        if count > 300 * 1024 * 1024 { return Err("FFmpeg archive exceeds the download limit.".into()); }
+        file.write_all(&buf[..n]).map_err(err)?;
+        hash.update(&buf[..n]);
+        let progress = if size > 0 { (count * 100 / size).min(100) as i32 } else { -1 };
+        let _ = app.emit("download-progress", progress);
+    }
+    drop(file);
+    if format!("{:x}", hash.finalize()) != expected || (size > 0 && count != size) {
+        return Err("FFmpeg archive checksum or size mismatch. Try again.".into());
+    }
+    let exe = bundled_7zip(app)?;
+    safe_listing(&exe, &archive)?;
+    let unpack = temp.path().join("unpacked");
+    let _ = app.emit("download-progress", -1i32);
+    let mut cmd = Command::new(exe);
+    let mut child = quiet(&mut cmd).arg("x").arg(&archive).arg(format!("-o{}", unpack.display()))
+        .args(["-y","-bd"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(err)?;
+    loop {
+        if state.download_cancel.load(Ordering::SeqCst) {
+            let _ = child.kill(); let _ = child.wait(); return Err("Installation cancelled.".into());
+        }
+        if let Some(status) = child.try_wait().map_err(err)? {
+            if !status.success() { return Err("FFmpeg extraction failed.".into()); }
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let bins: Vec<_> = WalkDir::new(&unpack).follow_links(false).into_iter().filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file() && e.file_name().to_string_lossy().eq_ignore_ascii_case("ffmpeg.exe"))
+        .map(|e| e.path().to_path_buf()).filter(|p| p.with_file_name("ffprobe.exe").is_file()).collect();
+    if bins.len() != 1 { return Err("Expected one FFmpeg and ffprobe pair in the archive.".into()); }
+    let relative = bins[0].strip_prefix(&unpack).map_err(err)?.to_path_buf();
+    let dest = root.join(format!("FFmpeg-{}", uuid::Uuid::new_v4()));
+    fs::rename(&unpack, &dest).map_err(err)?;
+    let ffmpeg = dest.join(relative);
+    Ok((ffmpeg.to_string_lossy().into_owned(), ffmpeg.with_file_name("ffprobe.exe").to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+pub async fn download_ffmpeg(app: AppHandle) -> Result<(String, String)> {
+    {
+        let state = app.state::<Runtime>();
+        if state.downloading.swap(true, Ordering::SeqCst) { return Err("A download is already running.".into()); }
+        state.download_cancel.store(false, Ordering::SeqCst);
+    }
+    let task_app = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || download_ffmpeg_bundle(&task_app)).await.map_err(err);
+    let state = app.state::<Runtime>();
+    state.downloading.store(false, Ordering::SeqCst);
+    if state.closing.load(Ordering::SeqCst) && state.child.lock().unwrap().is_none() &&
+        !state.benchmarking.load(Ordering::SeqCst) { app.exit(0); }
+    result?
+}
 
 #[cfg(test)]
 mod tests {
