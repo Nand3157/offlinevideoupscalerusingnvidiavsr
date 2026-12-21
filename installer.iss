@@ -1,5 +1,5 @@
 #define AppName "VSR Studio"
-#define AppVersion "1.0.1"
+#define AppVersion "1.0.2"
 #define AppExe "VSR Studio.exe"
 
 [Setup]
@@ -15,7 +15,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=.
-OutputBaseFilename=VSR-Studio-Setup-1.0.1
+OutputBaseFilename=VSR-Studio-Setup-1.0.2
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

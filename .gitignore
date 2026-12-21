@@ -6,4 +6,5 @@ tools/
 build/
 installer-output/
 VSR-Studio-Setup.exe
+VSR-Studio-Setup-*.exe
 *.spec

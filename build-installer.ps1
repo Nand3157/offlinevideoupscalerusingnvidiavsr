@@ -15,4 +15,4 @@ if (-not (Test-Path -LiteralPath "dist\VSR Studio.exe")) {
 }
 & $compiler "installer.iss"
 if ($LASTEXITCODE -ne 0) { throw "Installer build failed." }
-Write-Host "Built VSR-Studio-Setup-1.0.1.exe"
+Write-Host "Built VSR-Studio-Setup-1.0.2.exe"
