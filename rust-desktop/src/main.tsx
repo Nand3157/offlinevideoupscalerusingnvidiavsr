@@ -27,16 +27,10 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import FrameCompare from "./FrameCompare";
+import PerformancePanel from "./PerformancePanel";
+import type { Options } from "./types";
 
 type Tools = { nvencc: string; ffmpeg: string; ffprobe: string };
-type Options = {
-  width: number; height: number; algorithm: string; quality: number; strength: number;
-  codec: string; cq: number; maxrate: number; audio: string; preserve: boolean;
-  preview: boolean; start: number; length: number;
-  aspect: string; preset: string; rateMode: string; bitrate: number; multipass: string;
-  aq: boolean; temporalAq: boolean; lookahead: number; gop: number; depth: number;
-  audioBitrate: number; subtitles: boolean; chapters: boolean;
-};
 type Job = { id: string; source: string; output: string; status: string; meta?: string;
   result?: { path: string; start: number }; command?: string };
 type Release = { tag: string; size: number };
@@ -118,6 +112,7 @@ function App() {
   const [selected, setSelected] = useState("");
   const [settings, setSettings] = useState(false);
   const [about, setAbout] = useState(false);
+  const [performance, setPerformance] = useState(false);
   const [report, setReport] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
@@ -321,6 +316,11 @@ function App() {
     const dims: Record<string, number[]> = { "1080p": [1920,1080], "1440p": [2560,1440], "4K": [3840,2160] };
     if (dims[p]) setOptions(o => ({ ...o, width: dims[p][0], height: dims[p][1] }));
   };
+  const applyOptions = (o: Options) => {
+    setOptions(o);
+    setResolution(o.width === 1920 && o.height === 1080 ? "1080p" :
+      o.width === 2560 && o.height === 1440 ? "1440p" : o.width === 3840 && o.height === 2160 ? "4K" : "Custom");
+  };
   const changeContainer = (ext: string) => {
     setContainer(ext); containerRef.current = ext;
     updateJobs(list => list.map(j => j.status === "Done" ? j : ({ ...j, output: j.output.replace(/\.[^.\\/]+$/, "") + "." + ext,
@@ -348,6 +348,7 @@ function App() {
             </MenuItem>)}
           </Menu>
           <Tooltip title="About VSR Studio"><IconButton aria-label="About VSR Studio" onClick={() => setAbout(true)}><InfoOutlinedIcon /></IconButton></Tooltip>
+          <Button variant="outlined" onClick={() => setPerformance(true)}>Export &amp; performance</Button>
           <Button startIcon={<SettingsIcon />} variant="outlined" onClick={() => { setDraft(tools); setSettings(true); }}>Tool settings</Button>
         </Toolbar>
       </AppBar>
@@ -520,7 +521,7 @@ function App() {
           <Box sx={{ display: "flex", alignItems: "center", gap: 1.5 }}>
             <Box sx={{ width: 44, height: 44, display: "grid", placeItems: "center", bgcolor: colors.drop, color: "primary.main", borderRadius: 2 }}><MovieIcon /></Box>
             <Box><Typography fontWeight={750}>VSR Studio</Typography>
-              <Typography variant="caption" color="text.secondary">Rust edition · Version 2.3.0</Typography></Box>
+              <Typography variant="caption" color="text.secondary">Rust edition · Version 2.4.0</Typography></Box>
           </Box>
           <Typography variant="body2">A local desktop workspace for upscaling DRM-free videos with NVIDIA RTX Video Super Resolution and rigaya’s NVEncC.</Typography>
           <Divider />
@@ -562,6 +563,13 @@ function App() {
         <Button onClick={async () => { const p = await save({ defaultPath: editPath, filters: [{ name: "Video", extensions: ["mkv","mp4"] }] }); if (p) setEditPath(p); }}>Browse</Button></DialogContent>
       <DialogActions><Button onClick={() => setEdit(null)}>Cancel</Button><Button onClick={() => void editOutput()}>Apply</Button></DialogActions></Dialog>
     {comparison && <FrameCompare {...comparison} ffmpeg={tools.ffmpeg} ffprobe={tools.ffprobe} onClose={() => setComparison(null)} />}
+    {performance && <PerformancePanel options={options} setOptions={applyOptions} tools={tools}
+      source={selectedJob?.source || ""} output={selectedJob?.output || ""} busy={busy}
+      onClose={() => setPerformance(false)} onQueue={async (source, output) => {
+        await add([source]);
+        updateJobs(list => list.map(j => j.source.toLowerCase() === source.toLowerCase()
+          ? { ...j, output, status: "Queued", result: undefined, command: undefined } : j));
+      }} />}
     <Dialog open={!!notice} onClose={() => setNotice("")}><DialogContent><Alert severity="info">{notice}</Alert></DialogContent>
       <DialogActions><Button onClick={() => setNotice("")}>Close</Button></DialogActions></Dialog>
   </ThemeProvider>;

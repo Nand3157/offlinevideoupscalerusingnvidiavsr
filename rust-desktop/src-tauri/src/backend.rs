@@ -26,15 +26,20 @@ pub struct Runtime {
     download_cancel: AtomicBool,
     downloading: AtomicBool,
     closing: AtomicBool,
+    benchmarking: AtomicBool,
+    benchmark_cancel: AtomicBool,
+    records: Mutex<()>,
 }
 pub fn on_close(app: &AppHandle, api: &tauri::CloseRequestApi) {
     let state = app.state::<Runtime>();
     let mut child = state.child.lock().unwrap();
     let downloading = state.downloading.load(Ordering::SeqCst);
-    if child.is_some() || downloading {
+    let benchmarking = state.benchmarking.load(Ordering::SeqCst);
+    if child.is_some() || downloading || benchmarking {
         api.prevent_close();
         state.closing.store(true, Ordering::SeqCst);
         state.download_cancel.store(true, Ordering::SeqCst);
+        state.benchmark_cancel.store(true, Ordering::SeqCst);
         state.cancelled.store(true, Ordering::SeqCst);
         if let Some(p) = child.as_mut() { let _ = p.kill(); }
     }
@@ -239,6 +244,7 @@ pub fn start_encode(app: AppHandle, state: State<'_, Runtime>, exe: String, sour
     validate_target(&target_path)?;
     if !Path::new(&exe).is_file() || !Path::new(&source).is_file() { return Err("Executable or source file not found.".into()); }
     let mut guard = state.child.lock().map_err(err)?;
+    if state.benchmarking.load(Ordering::SeqCst) { return Err("A benchmark is running.".into()); }
     if guard.is_some() { return Err("An encode is already running.".into()); }
     let temp = target_path.with_file_name(format!(".{}.partial.{}", uuid::Uuid::new_v4(), target_path.extension().unwrap().to_string_lossy()));
     let a = args(&source, &temp.to_string_lossy(), &options)?;
@@ -269,8 +275,13 @@ pub fn start_encode(app: AppHandle, state: State<'_, Runtime>, exe: String, sour
             match publish(&temp, &target_path) { Ok(()) => true, Err(e) => { error = e; false } }
         } else { error = status.err().unwrap_or_else(|| "NVEncC exited unsuccessfully. Check the log.".into()); false };
         if !success { let _ = fs::remove_file(&temp); }
+        let entry = HistoryEntry { id: uuid::Uuid::new_v4().to_string(), source, target: target.clone(),
+            options, timestamp: now(), status: if success { "Done" } else if cancelled { "Cancelled" } else { "Failed" }.into() };
+        if let Err(e) = record_history(&state, entry) { let _ = app.emit("encode-log", format!("History: {e}\n")); }
+        let _ = app.emit("history-updated", ());
         let _ = app.emit("encode-finished", Finished { success, cancelled, target, error });
-        if state.closing.load(Ordering::SeqCst) && !state.downloading.load(Ordering::SeqCst) { app.exit(0); }
+        if state.closing.load(Ordering::SeqCst) && !state.downloading.load(Ordering::SeqCst) &&
+            !state.benchmarking.load(Ordering::SeqCst) { app.exit(0); }
     });
     Ok(command)
 }
@@ -293,6 +304,229 @@ fn probe_json(exe: &str, file: &str) -> Result<Value> {
     if !p.status.success() { return Err(String::from_utf8_lossy(&p.stderr).into_owned()); }
     serde_json::from_slice(&p.stdout).map_err(err)
 }
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    id: String, source: String, target: String, options: Options, timestamp: u64, status: String,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Preset { name: String, options: Options }
+fn read_list<T: serde::de::DeserializeOwned>(name: &str) -> Result<Vec<T>> {
+    let path = local_root().join(name);
+    if !path.exists() { return Ok(Vec::new()); }
+    serde_json::from_slice(&fs::read(path).map_err(err)?).map_err(err)
+}
+fn write_list<T: Serialize>(name: &str, list: &[T]) -> Result<()> {
+    fs::create_dir_all(local_root()).map_err(err)?;
+    let path = local_root().join(name);
+    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    fs::write(&temp, serde_json::to_vec_pretty(list).map_err(err)?).map_err(err)?;
+    if let Err(e) = fs::rename(&temp, &path) { let _ = fs::remove_file(temp); return Err(err(e)); }
+    Ok(())
+}
+fn record_history(state: &Runtime, entry: HistoryEntry) -> Result<()> {
+    let _lock = state.records.lock().map_err(err)?;
+    let mut list: Vec<HistoryEntry> = read_list("history.json")?;
+    list.insert(0, entry); list.truncate(100);
+    write_list("history.json", &list)
+}
+#[tauri::command]
+pub fn load_history(state: State<'_, Runtime>) -> Result<Vec<HistoryEntry>> {
+    let _lock = state.records.lock().map_err(err)?;
+    read_list("history.json")
+}
+#[tauri::command]
+pub fn clear_history(state: State<'_, Runtime>) -> Result<()> {
+    let _lock = state.records.lock().map_err(err)?;
+    write_list::<HistoryEntry>("history.json", &[])
+}
+fn validate_preset(p: &Preset) -> Result<()> {
+    if p.name.trim().is_empty() || p.name.len() > 80 { return Err("Preset name must be 1–80 characters.".into()); }
+    args("input", "output.mkv", &p.options)?;
+    Ok(())
+}
+#[tauri::command]
+pub fn load_presets(state: State<'_, Runtime>) -> Result<Vec<Preset>> {
+    let _lock = state.records.lock().map_err(err)?;
+    read_list("presets.json")
+}
+#[tauri::command]
+pub fn save_preset(state: State<'_, Runtime>, mut preset: Preset) -> Result<Vec<Preset>> {
+    preset.options.preview = false;
+    validate_preset(&preset)?;
+    let _lock = state.records.lock().map_err(err)?;
+    let mut list: Vec<Preset> = read_list("presets.json")?;
+    if list.iter().any(|p| p.name.eq_ignore_ascii_case(&preset.name)) {
+        return Err("A preset with this name already exists. Delete it before replacing it.".into());
+    }
+    list.push(preset);
+    write_list("presets.json", &list)?;
+    Ok(list)
+}
+#[tauri::command]
+pub fn delete_preset(state: State<'_, Runtime>, name: String) -> Result<Vec<Preset>> {
+    let _lock = state.records.lock().map_err(err)?;
+    let mut list: Vec<Preset> = read_list("presets.json")?;
+    list.retain(|p| p.name != name);
+    write_list("presets.json", &list)?;
+    Ok(list)
+}
+#[tauri::command]
+pub fn import_preset(state: State<'_, Runtime>, path: String) -> Result<Vec<Preset>> {
+    let meta = fs::metadata(&path).map_err(err)?;
+    if meta.len() > 65536 { return Err("Preset file is too large.".into()); }
+    let preset: Preset = serde_json::from_slice(&fs::read(path).map_err(err)?).map_err(err)?;
+    save_preset(state, preset)
+}
+#[tauri::command]
+pub fn export_preset(preset: Preset, path: String) -> Result<()> {
+    validate_preset(&preset)?;
+    fs::write(path, serde_json::to_vec_pretty(&preset).map_err(err)?).map_err(err)
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Gpu {
+    name: String, driver: String, utilization: Option<f64>, memory_used: Option<f64>,
+    memory_total: Option<f64>, temperature: Option<f64>, power: Option<f64>, power_limit: Option<f64>,
+}
+#[tauri::command]
+pub async fn gpu_stats() -> Result<Vec<Gpu>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = output("nvidia-smi", &["--query-gpu=name,driver_version,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit",
+            "--format=csv,noheader,nounits"])?;
+        if !p.status.success() { return Err(String::from_utf8_lossy(&p.stderr).into_owned()); }
+        let text = String::from_utf8_lossy(&p.stdout);
+        let mut gpus = Vec::new();
+        for line in text.lines() {
+            let fields: Vec<_> = line.split(',').map(str::trim).collect();
+            if fields.len() < 8 { continue; }
+            let num = |i: usize| fields[i].parse::<f64>().ok();
+            gpus.push(Gpu { name:fields[0].into(), driver:fields[1].into(), utilization:num(2),
+                memory_used:num(3), memory_total:num(4), temperature:num(5), power:num(6), power_limit:num(7) });
+        }
+        if gpus.is_empty() { return Err("No NVIDIA GPU telemetry available.".into()); }
+        Ok(gpus)
+    }).await.map_err(err)?
+}
+#[derive(Serialize)]
+pub struct Recommendation { options: Options, reason: String, duration: f64, audio_kbps: f64 }
+#[tauri::command]
+pub async fn recommend_settings(ffprobe: String, source: String, mut options: Options) -> Result<Recommendation> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let data = probe_json(&ffprobe, &source)?;
+        let video = video_stream(&data)?;
+        let height = video["height"].as_u64().unwrap_or(0);
+        let width = video["width"].as_u64().unwrap_or(0);
+        if height == 0 || width == 0 { return Err("Source dimensions unavailable.".into()); }
+        let duration = data["format"]["duration"].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        let audio_kbps: f64 = data["streams"].as_array().into_iter().flatten()
+            .filter(|s| s["codec_type"] == "audio").map(|s|
+                s["bit_rate"].as_str().and_then(|v| v.parse::<f64>().ok()).map(|v| v / 1000.0).unwrap_or(192.0)).sum();
+        let gpu = output("nvidia-smi", &["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"])
+            .ok().filter(|p| p.status.success()).map(|p| String::from_utf8_lossy(&p.stdout).lines().next().unwrap_or("").to_string())
+            .unwrap_or_default();
+        let memory = gpu.rsplit(',').next().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
+        let fps = stream_rate(video).unwrap_or(30.0);
+        let target = if height <= 540 { (1920,1080) } else if height <= 720 { (2560,1440) } else { (3840,2160) };
+        options.width = target.0; options.height = target.1; options.aspect = "fit".into();
+        options.codec = "hevc".into(); options.depth = 10;
+        options.preset = if (memory > 0 && memory < 8192) || fps > 60.0 { "P3" }
+            else if memory >= 12288 { "P5" } else { "P4" }.into();
+        options.rate_mode = "quality".into(); options.cq = 23.0; options.maxrate = 0;
+        options.preview = false;
+        let reason = format!("Source {width}×{height} at {fps:.2} fps. GPU: {}. Uses HEVC 10-bit, {} and quality VBR 23 with aspect preservation. This is a starting point; benchmark before a long export.",
+            if gpu.is_empty() { "unavailable" } else { &gpu }, options.preset);
+        Ok(Recommendation { options, duration, audio_kbps, reason })
+    }).await.map_err(err)?
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BenchmarkResult {
+    quality: u32, elapsed: f64, fps: Option<f64>, realtime: f64, bytes: u64,
+}
+#[derive(Clone, Serialize)]
+struct BenchmarkProgress { current: u32, total: u32, quality: u32 }
+fn benchmark(app: &AppHandle, exe: &str, ffprobe: &str, source: &str, mut options: Options, seconds: f64)
+    -> Result<Vec<BenchmarkResult>> {
+    if !Path::new(exe).is_file() || !Path::new(source).is_file() {
+        return Err("Configure NVEncC and select a source video.".into());
+    }
+    if !(5.0..=30.0).contains(&seconds) { return Err("Benchmark duration must be 5–30 seconds.".into()); }
+    let state = app.state::<Runtime>();
+    let temp = tempfile::tempdir().map_err(err)?;
+    options.preview = true; options.length = seconds; options.algorithm = "ngx-vsr".into();
+    let mut results = Vec::new();
+    for quality in 1..=4 {
+        if state.benchmark_cancel.load(Ordering::SeqCst) { return Err("Benchmark cancelled.".into()); }
+        let _ = app.emit("benchmark-progress", BenchmarkProgress { current:quality, total:4, quality });
+        options.quality = quality;
+        let target = temp.path().join(format!("quality-{quality}.mkv"));
+        let a = args(source, &target.to_string_lossy(), &options)?;
+        let log = temp.path().join("benchmark.log");
+        let file = fs::File::create(&log).map_err(err)?;
+        let stderr = file.try_clone().map_err(err)?;
+        let mut cmd = Command::new(exe);
+        let start = std::time::Instant::now();
+        let mut child = quiet(&mut cmd).args(a).stdout(Stdio::from(file)).stderr(Stdio::from(stderr)).spawn().map_err(err)?;
+        let status = loop {
+            if state.benchmark_cancel.load(Ordering::SeqCst) {
+                let _ = child.kill(); let _ = child.wait(); return Err("Benchmark cancelled.".into());
+            }
+            if let Some(s) = child.try_wait().map_err(err)? { break s; }
+            thread::sleep(Duration::from_millis(100));
+        };
+        let elapsed = start.elapsed().as_secs_f64().max(0.001);
+        if !status.success() {
+            let text = fs::read_to_string(log).unwrap_or_default();
+            return Err(format!("NVEncC benchmark failed at VSR level {quality}. {}", text.chars().rev().take(1200).collect::<String>().chars().rev().collect::<String>()));
+        }
+        let bytes = fs::metadata(&target).map_err(err)?.len();
+        let mut actual_duration = seconds;
+        let mut fps = None;
+        if !ffprobe.is_empty() {
+            if let Ok(data) = probe_json(ffprobe, &target.to_string_lossy()) {
+                if let Ok(v) = video_stream(&data) {
+                    actual_duration = v["duration"].as_str().or_else(|| data["format"]["duration"].as_str())
+                        .and_then(|s| s.parse::<f64>().ok()).unwrap_or(seconds);
+                    if let Some(rate) = stream_rate(v) {
+                        let frames = v["nb_frames"].as_str().and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(actual_duration * rate);
+                        fps = Some(frames / elapsed);
+                    }
+                }
+            }
+        }
+        results.push(BenchmarkResult { quality, elapsed, fps, realtime:actual_duration / elapsed, bytes });
+        let _ = fs::remove_file(target);
+    }
+    Ok(results)
+}
+#[tauri::command]
+pub async fn run_benchmark(app: AppHandle, exe: String, ffprobe: String, source: String,
+                           options: Options, seconds: f64) -> Result<Vec<BenchmarkResult>> {
+    {
+        let state = app.state::<Runtime>();
+        let child = state.child.lock().map_err(err)?;
+        if child.is_some() || state.benchmarking.swap(true, Ordering::SeqCst) {
+            return Err("An export or benchmark is already running.".into());
+        }
+        state.benchmark_cancel.store(false, Ordering::SeqCst);
+    }
+    let task_app = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move ||
+        benchmark(&task_app, &exe, &ffprobe, &source, options, seconds)).await.map_err(err);
+    let state = app.state::<Runtime>();
+    state.benchmarking.store(false, Ordering::SeqCst);
+    if state.closing.load(Ordering::SeqCst) && !state.downloading.load(Ordering::SeqCst) &&
+        state.child.lock().unwrap().is_none() { app.exit(0); }
+    result?
+}
+#[tauri::command]
+pub fn cancel_benchmark(state: State<'_, Runtime>) { state.benchmark_cancel.store(true, Ordering::SeqCst); }
 fn video_stream(v: &Value) -> Result<&Value> {
     v["streams"].as_array().and_then(|a| a.iter().find(|s| s["codec_type"] == "video"))
         .ok_or_else(|| "No video stream found.".into())
@@ -468,7 +702,8 @@ pub async fn download_nvencc(app: AppHandle) -> Result<String> {
     let result = tauri::async_runtime::spawn_blocking(move || download(&task_app)).await.map_err(err);
     app.state::<Runtime>().downloading.store(false, Ordering::SeqCst);
     if app.state::<Runtime>().closing.load(Ordering::SeqCst) &&
-        app.state::<Runtime>().child.lock().unwrap().is_none() { app.exit(0); }
+        app.state::<Runtime>().child.lock().unwrap().is_none() &&
+        !app.state::<Runtime>().benchmarking.load(Ordering::SeqCst) { app.exit(0); }
     result?
 }
 #[tauri::command]
@@ -506,5 +741,23 @@ mod tests {
     #[test] fn parses_fractional_frame_rates() {
         assert!((rate("24000/1001").unwrap() - 23.976).abs() < 0.001);
         assert!(rate("0/0").is_none());
+    }
+    #[test] fn validates_and_roundtrips_presets() {
+        let preset = Preset { name: "Cinema".into(), options: options() };
+        assert!(validate_preset(&preset).is_ok());
+        let json = serde_json::to_vec(&preset).unwrap();
+        let restored: Preset = serde_json::from_slice(&json).unwrap();
+        assert_eq!(restored.name, "Cinema");
+        assert_eq!(restored.options.width, 3840);
+        let invalid = Preset { name: "".into(), options: options() };
+        assert!(validate_preset(&invalid).is_err());
+    }
+    #[test] fn history_keeps_export_settings() {
+        let entry = HistoryEntry { id: "test".into(), source: "in.mp4".into(),
+            target: "out.mkv".into(), options: options(), timestamp: 123, status: "Done".into() };
+        let json = serde_json::to_vec(&entry).unwrap();
+        let restored: HistoryEntry = serde_json::from_slice(&json).unwrap();
+        assert_eq!(restored.options.algorithm, "ngx-vsr");
+        assert_eq!(restored.target, "out.mkv");
     }
 }

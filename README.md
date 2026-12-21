@@ -2,7 +2,7 @@
 
 ## Rust and Material UI edition
 
-The [Rust desktop edition](rust-desktop/README.md) uses Tauri, React and Material UI. Windows builds are available as `VSR-Studio-Rust-2.3.0-Setup.exe` and `VSR-Studio-Rust-2.3.0-Portable.zip`. The frame comparison viewer supports fullscreen, side-by-side and wipe views, frame stepping, zoom and synchronized panning. Configure ffmpeg and ffprobe to use it. The palette icon switches themes and the information icon shows app details. The original Python edition remains available below.
+The [Rust desktop edition](rust-desktop/README.md) uses Tauri, React and Material UI. Windows builds are available as `VSR-Studio-Rust-2.4.0-Setup.exe` and `VSR-Studio-Rust-2.4.0-Portable.zip`. Export & performance includes GPU telemetry, recommendations, size estimates, presets, history and VSR benchmarking. The comparison viewer supports fullscreen, side-by-side and wipe views. The original Python edition remains available below.
 
 NVEncC and the GPU determine video encoding throughput. The Rust edition changes the desktop application runtime.
 
