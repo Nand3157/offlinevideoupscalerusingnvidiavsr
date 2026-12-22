@@ -4,6 +4,15 @@ Changes to VSR Studio are listed by release. Windows installers and portable bui
 
 ## [Unreleased]
 
+## [3.0.2]
+
+- Moved file dialogs and folder scanning off the GPUI thread to address crashes when adding videos.
+- Added per-setting automatic quality controls and an automatic quality preset.
+- Added typed width and height fields with source aspect-ratio fitting.
+- Added a local panic log for diagnosing unexpected crashes.
+
+## [3.0.1]
+
 - Removed the retired Python and Tauri editions from the default branch. The native GPUI edition is now the sole application.
 
 ## [3.0.1]

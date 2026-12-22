@@ -8,6 +8,11 @@ use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*
 use gpui_platform::application;
 
 fn main() {
+    std::panic::set_hook(Box::new(|panic| {
+        let dir = services::root();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("gpui-crash.log"), panic.to_string());
+    }));
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--setup-tools-ui") {
         setup::run(
@@ -46,6 +51,7 @@ fn main() {
             },
             |window, cx| {
                 let studio = cx.new(ui::Studio::new);
+                studio.update(cx, |studio, cx| studio.attach_dimension_focus(window, cx));
                 let weak = studio.downgrade();
                 window.on_window_should_close(cx, move |_, cx| {
                     weak.update(cx, |studio, cx| studio.request_close(cx))

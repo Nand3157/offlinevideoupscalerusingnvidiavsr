@@ -1,9 +1,10 @@
 use crate::{
-    core::Options,
-    services::{self, Event, History, Job, Preset, Tools},
+    core::{self, Options},
+    services::{self, Event, History, Job, Picker, Preset, Tools},
 };
 use gpui::{
-    ClipboardItem, Context, ExternalPaths, SharedString, Window, div, img, prelude::*, px, rgb,
+    ClipboardItem, Context, ExternalPaths, FocusHandle, KeyDownEvent, SharedString, Subscription,
+    Window, div, img, prelude::*, px, rgb,
 };
 use std::{
     path::{Path, PathBuf},
@@ -34,6 +35,7 @@ const COLORS: [(u32, u32, u32, u32); 4] = [
 ];
 #[derive(Clone)]
 enum Action {
+    Auto(&'static str),
     Fallback,
     Page(usize),
     Select(usize),
@@ -80,6 +82,11 @@ pub struct Studio {
     rx: Receiver<Event>,
     cancel: Arc<AtomicBool>,
     busy: bool,
+    picking: bool,
+    scanning: bool,
+    dimension_focus: [FocusHandle; 2],
+    dimension_subscriptions: Vec<Subscription>,
+    editing_dimension: Option<(&'static str, String, bool)>,
     progress: f64,
     status: String,
     log: String,
@@ -100,6 +107,187 @@ pub struct Studio {
     benchmark: Vec<String>,
 }
 impl Studio {
+    pub fn attach_dimension_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (i, key) in ["width", "height"].into_iter().enumerate() {
+            let handle = self.dimension_focus[i].clone();
+            let sub = cx.on_blur(&handle, window, move |this, _, cx| {
+                this.finish_dimension(key);
+                cx.notify();
+            });
+            self.dimension_subscriptions.push(sub);
+        }
+    }
+
+    fn dimensions(&self) -> (u32, u32) {
+        let info = self.selected_job().map(|j| &j.info);
+        if self.options.aspect == "fit" {
+            if let Some(info) = info {
+                return core::fit_dimensions(
+                    self.options.width,
+                    self.options.height,
+                    info.width,
+                    info.height,
+                );
+            }
+        }
+        (self.options.width, self.options.height)
+    }
+
+    fn finish_dimension(&mut self, key: &'static str) {
+        if !self.editing_dimension.as_ref().is_some_and(|e| e.0 == key) {
+            return;
+        }
+        let (_, text, _) = self.editing_dimension.take().unwrap();
+        let Some(value) = text
+            .parse::<u32>()
+            .ok()
+            .filter(|n| (16..=16384).contains(n))
+        else {
+            self.status = "Enter a dimension from 16 to 16384 pixels.".into();
+            return;
+        };
+        let value = value / 2 * 2;
+        let info = self
+            .selected_job()
+            .map(|j| (j.info.width, j.info.height))
+            .unwrap_or((0, 0));
+        let ratio = self.options.aspect == "fit" && info.0 > 0 && info.1 > 0;
+        let even = |n: f64| ((n.round() as u32) / 2 * 2).clamp(16, 16384);
+        if key == "width" {
+            self.options.width = value;
+            if ratio {
+                self.options.height = even(value as f64 * info.1 as f64 / info.0 as f64);
+            }
+        } else {
+            self.options.height = value;
+            if ratio {
+                self.options.width = even(value as f64 * info.0 as f64 / info.1 as f64);
+            }
+        }
+        self.status = "Resolution updated.".into();
+    }
+
+    fn dimension_key(&mut self, key: &'static str, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if !self.editing_dimension.as_ref().is_some_and(|e| e.0 == key) {
+            return;
+        }
+        let stroke = &event.keystroke;
+        if stroke.key == "enter" {
+            self.finish_dimension(key);
+        } else if stroke.key == "escape" {
+            self.editing_dimension = None;
+        } else if let Some((_, text, replace)) = self.editing_dimension.as_mut() {
+            if stroke.modifiers.control && stroke.key.eq_ignore_ascii_case("a") {
+                *replace = true;
+            } else if stroke.modifiers.control && stroke.key.eq_ignore_ascii_case("v") {
+                if let Some(s) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).take(5).collect();
+                    if *replace {
+                        text.clear();
+                    }
+                    *replace = false;
+                    text.push_str(&digits);
+                }
+            } else if stroke.key == "backspace" || stroke.key == "delete" {
+                if *replace {
+                    text.clear();
+                } else {
+                    text.pop();
+                }
+                *replace = false;
+            } else if !stroke.modifiers.control && !stroke.modifiers.alt {
+                if let Some(c) = stroke
+                    .key_char
+                    .as_ref()
+                    .filter(|s| s.chars().all(|c| c.is_ascii_digit()))
+                {
+                    if *replace {
+                        text.clear();
+                    }
+                    *replace = false;
+                    if text.len() < 5 {
+                        text.push_str(c);
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn dimension_row(
+        &self,
+        key: &'static str,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let dims = self.dimensions();
+        let value = if index == 0 { dims.0 } else { dims.1 }.to_string();
+        let value = self
+            .editing_dimension
+            .as_ref()
+            .filter(|e| e.0 == key)
+            .map(|e| e.1.clone())
+            .unwrap_or(value);
+        let handle = self.dimension_focus[index].clone();
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(COLORS[self.theme].1))
+            .child(div().flex_1().text_sm().child(if index == 0 {
+                "Custom width"
+            } else {
+                "Custom height"
+            }))
+            .child(
+                div()
+                    .id(format!("{key}-input"))
+                    .track_focus(&handle)
+                    .w(px(110.))
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(COLORS[self.theme].3))
+                    .text_center()
+                    .text_color(rgb(COLORS[self.theme].2))
+                    .cursor_text()
+                    .child(value.clone())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some((old, _, _)) = this.editing_dimension.as_ref() {
+                            let old = *old;
+                            if old != key {
+                                this.finish_dimension(old);
+                            }
+                        }
+                        window.focus(&this.dimension_focus[index], cx);
+                        this.editing_dimension = Some((key, value.clone(), true));
+                        cx.notify();
+                    }))
+                    .on_key_down(
+                        cx.listener(move |this, event, _, cx| this.dimension_key(key, event, cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(self.muted()))
+                    .child("px · Enter to apply"),
+            )
+    }
+    fn auto_flag(key: &str) -> u32 {
+        match key {
+            "vsr" => core::AUTO_VSR,
+            "strength" => core::AUTO_STRENGTH,
+            "cq" => core::AUTO_CQ,
+            "deint" => core::AUTO_DEINT,
+            "denoise" => core::AUTO_DENOISE,
+            "deband" => core::AUTO_DEBAND,
+            "scenes" => core::AUTO_SCENES,
+            _ => 0,
+        }
+    }
     pub fn request_close(&mut self, cx: &mut Context<Self>) -> bool {
         if self.busy {
             self.cancel.store(true, Ordering::SeqCst);
@@ -127,6 +315,11 @@ impl Studio {
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
             busy: false,
+            picking: false,
+            scanning: false,
+            dimension_focus: [cx.focus_handle(), cx.focus_handle()],
+            dimension_subscriptions: Vec::new(),
+            editing_dimension: None,
             progress: 0.,
             status: "Ready".into(),
             log: String::new(),
@@ -157,6 +350,19 @@ impl Studio {
                     while let Ok(event) = this.rx.try_recv() {
                         changed = true;
                         match event {
+                            Event::Picked(kind, paths) => {
+                                this.picking = false;
+                                this.handle_pick(kind, paths);
+                            }
+                            Event::PickError => {
+                                this.picking = false;
+                                this.status =
+                                    "The file picker could not open. Please try again.".into();
+                            }
+                            Event::Scanned(paths) => {
+                                this.scanning = false;
+                                this.add_sources(paths);
+                            }
                             Event::Log(s) => {
                                 this.log.push_str(&s);
                                 if this.log.len() > 180_000 {
@@ -179,9 +385,10 @@ impl Studio {
                                 this.history =
                                     services::read_json("gpui-history.json").unwrap_or_default();
                             }
-                            Event::Metadata(id, m) => {
+                            Event::Metadata(id, m, info) => {
                                 if let Some(j) = this.jobs.iter_mut().find(|j| j.id == id) {
                                     j.metadata = m;
+                                    j.info = info;
                                 }
                             }
                             Event::Tools(t) => {
@@ -277,42 +484,199 @@ impl Studio {
         self.selected.and_then(|i| self.jobs.get(i))
     }
     fn add_paths(&mut self, paths: Vec<PathBuf>) {
-        for p in paths {
-            let files = if p.is_dir() {
-                services::scan_folder(&p)
-            } else {
-                vec![p.to_string_lossy().into_owned()]
-            };
-            for source in files {
-                if self
-                    .jobs
-                    .iter()
-                    .any(|j| j.source.eq_ignore_ascii_case(&source))
-                {
-                    continue;
+        if self.scanning || paths.is_empty() {
+            return;
+        }
+        self.scanning = true;
+        self.status = "Scanning selected videos…".into();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let mut sources = Vec::new();
+            for p in paths {
+                if p.is_dir() {
+                    sources.extend(services::scan_folder(&p));
+                } else {
+                    sources.push(p.to_string_lossy().into_owned());
                 }
-                let job = Job::new(source);
-                if self.selected.is_none() {
-                    self.selected = Some(self.jobs.len());
-                }
-                if !self.tools.ffprobe.is_empty() {
-                    let (exe, id, path, tx) = (
-                        self.tools.ffprobe.clone(),
-                        job.id.clone(),
-                        job.source.clone(),
-                        self.tx.clone(),
-                    );
-                    thread::spawn(move || {
-                        if let Ok(m) = services::metadata(&exe, &path) {
-                            let _ = tx.send(Event::Metadata(id, m));
-                        }
-                    });
-                }
-                self.jobs.push(job);
             }
+            sources.sort();
+            let _ = tx.send(Event::Scanned(sources));
+        });
+    }
+
+    fn add_sources(&mut self, sources: Vec<String>) {
+        let mut probes = Vec::new();
+        for source in sources {
+            if self
+                .jobs
+                .iter()
+                .any(|j| j.source.eq_ignore_ascii_case(&source))
+            {
+                continue;
+            }
+            let job = Job::new(source);
+            if self.selected.is_none() {
+                self.selected = Some(self.jobs.len());
+            }
+            probes.push((job.id.clone(), job.source.clone()));
+            self.jobs.push(job);
+        }
+        let exe = self.tools.ffprobe.clone();
+        let tx = self.tx.clone();
+        if !exe.is_empty() {
+            thread::spawn(move || {
+                for (id, path) in probes {
+                    if let Ok((metadata, info)) = services::metadata(&exe, &path) {
+                        let _ = tx.send(Event::Metadata(id, metadata, info));
+                    }
+                }
+            });
         }
         self.status = format!("{} videos in queue", self.jobs.len());
     }
+    fn open_picker(&mut self, kind: Picker) {
+        if self.picking || self.scanning {
+            return;
+        }
+        self.picking = true;
+        self.status = "Waiting for file selection…".into();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let dialog = rfd::FileDialog::new();
+                match &kind {
+                    Picker::Videos => dialog
+                        .add_filter("Videos", &["mp4", "mkv", "mov", "webm"])
+                        .pick_files()
+                        .unwrap_or_default(),
+                    Picker::Folder => dialog.pick_folder().into_iter().collect(),
+                    Picker::Output(_, name) => dialog
+                        .add_filter("Video", &["mkv", "mp4"])
+                        .set_file_name(name)
+                        .save_file()
+                        .into_iter()
+                        .collect(),
+                    Picker::Tool(_) => dialog
+                        .add_filter("Executable", &["exe"])
+                        .pick_file()
+                        .into_iter()
+                        .collect(),
+                    Picker::Merge(_) => dialog
+                        .add_filter("Video", &["mkv", "mp4"])
+                        .set_file_name("combined.mkv")
+                        .save_file()
+                        .into_iter()
+                        .collect(),
+                    Picker::SavePreset => dialog
+                        .add_filter("JSON", &["json"])
+                        .set_file_name("My preset.json")
+                        .save_file()
+                        .into_iter()
+                        .collect(),
+                    Picker::ImportPreset => dialog
+                        .add_filter("JSON", &["json"])
+                        .pick_file()
+                        .into_iter()
+                        .collect(),
+                    Picker::ExportPreset(preset) => dialog
+                        .set_file_name(format!("{}.json", preset.name))
+                        .save_file()
+                        .into_iter()
+                        .collect(),
+                }
+            }));
+            let _ = match result {
+                Ok(paths) => tx.send(Event::Picked(kind, paths)),
+                Err(_) => tx.send(Event::PickError),
+            };
+        });
+    }
+
+    fn handle_pick(&mut self, kind: Picker, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            self.status = "Selection cancelled.".into();
+            return;
+        }
+        if matches!(kind, Picker::Videos | Picker::Folder) {
+            self.add_paths(paths);
+            return;
+        }
+        let p = &paths[0];
+        match kind {
+            Picker::Output(id, _) => {
+                if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+                    job.target = p.to_string_lossy().into_owned();
+                    job.status = "Queued".into();
+                    job.result = None;
+                }
+                self.status = "Output path updated.".into();
+            }
+            Picker::Tool(kind) => {
+                let path = p.to_string_lossy().into_owned();
+                match kind {
+                    "nvencc" => self.tools.nvencc = path,
+                    "ffmpeg" => self.tools.ffmpeg = path,
+                    _ => self.tools.ffprobe = path,
+                }
+                self.status = services::write_json("tools.json", &self.tools)
+                    .map(|_| "Tool path saved.".into())
+                    .unwrap_or_else(|e| e);
+                self.refresh_gpu();
+            }
+            Picker::Merge(normalize) if !self.busy => {
+                let jobs: Vec<_> = self
+                    .jobs
+                    .iter()
+                    .filter(|j| j.status == "Done" && j.result.is_some())
+                    .cloned()
+                    .collect();
+                let tools = self.tools.clone();
+                let path = p.to_string_lossy().into_owned();
+                self.status = "Combining exports…".into();
+                self.task(move |_, cancel| {
+                    services::merge(&tools, &jobs, &path, normalize, &cancel)
+                        .map(|p| format!("Combined video saved: {p}"))
+                });
+            }
+            Picker::SavePreset => {
+                let name = p
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                self.presets.retain(|v| v.name != name);
+                self.presets.push(Preset {
+                    name,
+                    options: self.options.clone(),
+                });
+                self.status = services::write_json("gpui-presets.json", &self.presets)
+                    .map(|_| "Preset saved.".into())
+                    .unwrap_or_else(|e| e);
+            }
+            Picker::ImportPreset => {
+                match std::fs::read(p)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Preset>(&b).ok())
+                {
+                    Some(v) if crate::core::args("in", "out.mkv", &v.options).is_ok() => {
+                        self.presets.push(v);
+                        let _ = services::write_json("gpui-presets.json", &self.presets);
+                        self.status = "Preset imported.".into();
+                    }
+                    _ => self.status = "Invalid preset JSON or settings.".into(),
+                }
+            }
+            Picker::ExportPreset(preset) => {
+                self.status = serde_json::to_vec_pretty(&preset)
+                    .map_err(|e| e.to_string())
+                    .and_then(|data| std::fs::write(p, data).map_err(|e| e.to_string()))
+                    .map(|_| "Preset exported.".into())
+                    .unwrap_or_else(|e| e);
+            }
+            _ => (),
+        }
+    }
+
     fn load_frame(&mut self) {
         let Some(job) = self.selected_job().cloned() else {
             return;
@@ -336,7 +700,7 @@ impl Studio {
         });
     }
     fn export(&mut self, preview: bool) {
-        if self.busy {
+        if self.busy || self.scanning || self.picking {
             return;
         }
         let jobs = if preview {
@@ -366,6 +730,7 @@ impl Studio {
     }
     fn field(&mut self, field: &'static str, delta: i32) {
         let o = &mut self.options;
+        o.auto_mask &= !Self::auto_flag(field);
         match field {
             "resolution" => {
                 let dims = [(1920, 1080), (2560, 1440), (3840, 2160), (7680, 4320)];
@@ -394,6 +759,7 @@ impl Studio {
                 o.preset = format!("P{}", (n - 1 + delta).rem_euclid(7) + 1);
             }
             "rate" => {
+                o.auto_mask &= !core::AUTO_CQ;
                 let list = ["quality", "vbr", "cbr"];
                 let i = list.iter().position(|s| *s == o.rate_mode).unwrap_or(0) as i32;
                 o.rate_mode = list[(i + delta).rem_euclid(3) as usize].into();
@@ -427,6 +793,7 @@ impl Studio {
             "start" => o.start = (o.start + delta as f64 * 5.).clamp(0., 86400.),
             "length" => o.length = (o.length + delta as f64 * 5.).clamp(5., 120.),
             "clear_scenes" => {
+                o.auto_mask &= !core::AUTO_SCENES;
                 o.scenes.clear();
                 o.scene_source = None;
             }
@@ -434,7 +801,27 @@ impl Studio {
         }
     }
     fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((key, _, _)) = self.editing_dimension.as_ref() {
+            let key = *key;
+            self.finish_dimension(key);
+        }
         match action {
+            Action::Auto(key) => {
+                let flag = if key == "all" {
+                    core::AUTO_ALL
+                } else {
+                    Self::auto_flag(key)
+                };
+                if self.options.auto_mask & flag == flag {
+                    self.options.auto_mask &= !flag;
+                } else {
+                    self.options.auto_mask |= flag;
+                    if flag & (core::AUTO_CQ | core::AUTO_SCENES) != 0 {
+                        self.options.rate_mode = "quality".into();
+                    }
+                }
+                self.status = "Automatic quality settings updated.".into();
+            }
             Action::Fallback if !self.busy => {
                 self.options.algorithm = "lanczos".into();
                 self.status = "Lanczos selected for testing.".into();
@@ -470,34 +857,20 @@ impl Studio {
                 self.images = None;
             }
             Action::AddFiles if !self.busy => {
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("Videos", &["mp4", "mkv", "mov", "webm"])
-                    .pick_files()
-                {
-                    self.add_paths(p);
-                }
+                self.open_picker(Picker::Videos);
             }
             Action::AddFolder if !self.busy => {
-                if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                    self.add_paths(vec![p]);
-                }
+                self.open_picker(Picker::Folder);
             }
             Action::Output if !self.busy => {
                 if let Some(i) = self.selected {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .add_filter("Video", &["mkv", "mp4"])
-                        .set_file_name(
-                            Path::new(&self.jobs[i].target)
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy(),
-                        )
-                        .save_file()
-                    {
-                        self.jobs[i].target = p.to_string_lossy().into_owned();
-                        self.jobs[i].status = "Queued".into();
-                        self.jobs[i].result = None;
-                    }
+                    let job = &self.jobs[i];
+                    let name = Path::new(&job.target)
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    self.open_picker(Picker::Output(job.id.clone(), name));
                 }
             }
             Action::Export(p) => self.export(p),
@@ -508,7 +881,8 @@ impl Studio {
             }
             Action::Copy => {
                 if let Some(j) = self.selected_job() {
-                    match crate::core::args(&j.source, &j.target, &self.options) {
+                    let options = services::resolve_options(self.options.clone(), &j.info);
+                    match crate::core::args(&j.source, &j.target, &options) {
                         Ok(a) => {
                             let cmd = std::iter::once(self.tools.nvencc.clone())
                                 .chain(a)
@@ -524,6 +898,7 @@ impl Studio {
             }
             Action::Field(f, d) => self.field(f, d),
             Action::Profile(p) => {
+                self.options.auto_mask = 0;
                 let (strength, cq, preset, look) = [
                     (0.7, 18., "P6", 16),
                     (1., 16., "P7", 24),
@@ -548,20 +923,7 @@ impl Studio {
                 let _ = services::write_json("gpui-theme.json", &self.theme);
             }
             Action::Tool(kind) if !self.busy => {
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("Executable", &["exe"])
-                    .pick_file()
-                {
-                    let s = p.to_string_lossy().into_owned();
-                    match kind {
-                        "nvencc" => self.tools.nvencc = s,
-                        "ffmpeg" => self.tools.ffmpeg = s,
-                        _ => self.tools.ffprobe = s,
-                    }
-                    self.status = services::write_json("tools.json", &self.tools)
-                        .map(|_| "Tool path saved.".into())
-                        .unwrap_or_else(|e| e);
-                }
+                self.open_picker(Picker::Tool(kind));
             }
             Action::Download => {
                 let tools = self.tools.clone();
@@ -573,6 +935,7 @@ impl Studio {
             }
             Action::CheckGpu => self.refresh_gpu(),
             Action::Scan => {
+                self.options.auto_mask &= !core::AUTO_SCENES;
                 if let Some(j) = self.selected_job().cloned() {
                     self.scene_source = j.source.clone();
                     let tools = self.tools.clone();
@@ -586,6 +949,7 @@ impl Studio {
                 }
             }
             Action::Scene(i, d) => {
+                self.options.auto_mask &= !core::AUTO_SCENES;
                 if let Some(z) = self.options.scenes.get_mut(i) {
                     z.quality = (z.quality + d as f64).clamp(
                         0.,
@@ -624,25 +988,16 @@ impl Studio {
             Action::Zoom => self.zoom = (self.zoom + 1) % 3,
             Action::Fullscreen => window.toggle_fullscreen(),
             Action::Merge(normalize) if !self.busy => {
-                let jobs: Vec<_> = self
+                if self
                     .jobs
                     .iter()
                     .filter(|j| j.status == "Done" && j.result.is_some())
-                    .cloned()
-                    .collect();
-                if jobs.len() < 2 {
-                    self.status = "Complete two full exports first.".into();
-                } else if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("Video", &["mkv", "mp4"])
-                    .set_file_name("combined.mkv")
-                    .save_file()
+                    .count()
+                    < 2
                 {
-                    let tools = self.tools.clone();
-                    self.status = "Combining exports…".into();
-                    self.task(move |_, c| {
-                        services::merge(&tools, &jobs, &p.to_string_lossy(), normalize, &c)
-                            .map(|p| format!("Combined video saved: {p}"))
-                    });
+                    self.status = "Complete two full exports first.".into();
+                } else {
+                    self.open_picker(Picker::Merge(normalize));
                 }
             }
             Action::Benchmark => {
@@ -680,49 +1035,8 @@ impl Studio {
                     });
                 }
             }
-            Action::SavePreset => {
-                if let Some(p) = rfd::FileDialog::new()
-                    .set_file_name("My preset.json")
-                    .add_filter("JSON", &["json"])
-                    .save_file()
-                {
-                    let name = p
-                        .file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    self.presets.retain(|v| v.name != name);
-                    self.presets.push(Preset {
-                        name,
-                        options: self.options.clone(),
-                    });
-                    self.status = services::write_json("gpui-presets.json", &self.presets)
-                        .map(|_| "Preset saved.".into())
-                        .unwrap_or_else(|e| e);
-                }
-            }
-            Action::ImportPreset => {
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("JSON", &["json"])
-                    .pick_file()
-                {
-                    match std::fs::read(p)
-                        .ok()
-                        .and_then(|b| serde_json::from_slice::<Preset>(&b).ok())
-                    {
-                        Some(v) => {
-                            if crate::core::args("in", "out.mkv", &v.options).is_ok() {
-                                self.presets.push(v);
-                                let _ = services::write_json("gpui-presets.json", &self.presets);
-                                self.status = "Preset imported.".into();
-                            } else {
-                                self.status = "Invalid preset settings.".into();
-                            }
-                        }
-                        None => self.status = "Invalid preset JSON.".into(),
-                    }
-                }
-            }
+            Action::SavePreset => self.open_picker(Picker::SavePreset),
+            Action::ImportPreset => self.open_picker(Picker::ImportPreset),
             Action::ApplyPreset(i) => {
                 self.options = self.presets[i].options.clone();
                 self.page = 1;
@@ -733,15 +1047,7 @@ impl Studio {
                 let _ = services::write_json("gpui-presets.json", &self.presets);
             }
             Action::ExportPreset(i) => {
-                if let Some(p) = rfd::FileDialog::new()
-                    .set_file_name(format!("{}.json", self.presets[i].name))
-                    .save_file()
-                {
-                    self.status =
-                        std::fs::write(p, serde_json::to_vec_pretty(&self.presets[i]).unwrap())
-                            .map(|_| "Preset exported.".into())
-                            .unwrap_or_else(|e| e.to_string());
-                }
+                self.open_picker(Picker::ExportPreset(self.presets[i].clone()))
             }
             Action::History => {
                 self.history = services::read_json("gpui-history.json").unwrap_or_default();
@@ -833,7 +1139,9 @@ impl Studio {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (_, panel, _, _) = COLORS[self.theme];
-        div()
+        let flag = Self::auto_flag(key);
+        let automatic = flag != 0 && self.options.auto_mask & flag != 0;
+        let row = div()
             .flex()
             .items_center()
             .gap_3()
@@ -873,7 +1181,7 @@ impl Studio {
                     .text_center()
                     .text_sm()
                     .text_color(rgb(COLORS[self.theme].2))
-                    .child(value),
+                    .child(if automatic { "Auto".into() } else { value }),
             )
             .child(self.button(
                 format!("{key}-plus"),
@@ -882,7 +1190,19 @@ impl Studio {
                 false,
                 true,
                 cx,
+            ));
+        if flag != 0 {
+            row.child(self.button(
+                format!("{key}-auto"),
+                "Auto",
+                Action::Auto(key),
+                automatic,
+                true,
+                cx,
             ))
+        } else {
+            row
+        }
     }
     fn queue_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut body = div()
@@ -1057,6 +1377,14 @@ impl Studio {
                 "Export settings",
                 "Configure resolution, encoding and output streams.",
             ))
+            .child(self.button(
+                "auto-export-quality",
+                "Auto all video quality",
+                Action::Auto("all"),
+                o.auto_mask == core::AUTO_ALL,
+                true,
+                cx,
+            ))
             .child(
                 div().flex().gap_2().children(
                     ["Natural", "Maximum detail", "Gentle VSR", "Faster preview"]
@@ -1077,24 +1405,12 @@ impl Studio {
             .child(self.field_row(
                 "resolution",
                 "Resolution",
-                format!("{} × {}", o.width, o.height),
+                format!("{} × {}", self.dimensions().0, self.dimensions().1),
                 "Cycle through 1080p, 1440p, 4K and 8K.",
                 cx,
             ))
-            .child(self.field_row(
-                "width",
-                "Custom width",
-                o.width.to_string(),
-                "Adjust width in 16-pixel steps.",
-                cx,
-            ))
-            .child(self.field_row(
-                "height",
-                "Custom height",
-                o.height.to_string(),
-                "Adjust height in 16-pixel steps.",
-                cx,
-            ))
+            .child(self.dimension_row("width", 0, cx))
+            .child(self.dimension_row("height", 1, cx))
             .child(self.field_row(
                 "aspect",
                 "Aspect ratio",
@@ -1260,6 +1576,14 @@ impl Studio {
             .child(self.heading(
                 "Video quality",
                 "Filters, scene quality zones and reference metrics.",
+            ))
+            .child(div().flex().gap_2()
+                .child(self.button("auto-quality", "Auto all video quality", Action::Auto("all"),
+                    o.auto_mask == core::AUTO_ALL, true, cx))
+                .child(self.button("auto-scenes", "Auto scene quality", Action::Auto("scenes"),
+                    o.auto_mask & core::AUTO_SCENES != 0, true, cx)))
+            .child(div().text_xs().text_color(rgb(self.muted())).child(
+                "Auto uses source metadata and conservative bitrate heuristics. Auto scene quality scans each full export and requires FFmpeg/ffprobe."
             ))
             .child(self.field_row(
                 "deint",

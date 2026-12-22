@@ -8,7 +8,7 @@
 [Setup]
 AppId={{EBA4328D-2E0F-47E1-BA75-97B4AC2DB841}
 AppName=VSR Studio GPUI
-AppVersion=3.0.1
+AppVersion=3.0.2
 AppPublisher=VSR Studio
 DefaultDirName={localappdata}\Programs\VSR Studio GPUI
 DefaultGroupName=VSR Studio GPUI
@@ -16,7 +16,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#OutputPath}
-OutputBaseFilename=VSR-Studio-GPUI-3.0.1-Setup
+OutputBaseFilename=VSR-Studio-GPUI-3.0.2-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

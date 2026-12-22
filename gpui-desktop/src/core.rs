@@ -8,6 +8,8 @@ fn err(e: impl std::fmt::Display) -> String {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Options {
+    #[serde(default)]
+    pub auto_mask: u32,
     pub width: u32,
     pub height: u32,
     pub algorithm: String,
@@ -44,6 +46,33 @@ pub struct Options {
     pub scenes: Vec<SceneZone>,
     #[serde(default)]
     pub scene_source: Option<String>,
+}
+
+pub const AUTO_VSR: u32 = 1 << 0;
+pub const AUTO_STRENGTH: u32 = 1 << 1;
+pub const AUTO_CQ: u32 = 1 << 2;
+pub const AUTO_DEINT: u32 = 1 << 3;
+pub const AUTO_DENOISE: u32 = 1 << 4;
+pub const AUTO_DEBAND: u32 = 1 << 5;
+pub const AUTO_SCENES: u32 = 1 << 6;
+pub const AUTO_ALL: u32 = (1 << 7) - 1;
+
+/// Fit a source inside the requested bounds, keeping encoder dimensions even.
+pub fn fit_dimensions(
+    width: u32,
+    height: u32,
+    source_width: u32,
+    source_height: u32,
+) -> (u32, u32) {
+    if source_width == 0 || source_height == 0 {
+        return (width, height);
+    }
+    let scale = (width as f64 / source_width as f64).min(height as f64 / source_height as f64);
+    let even = |n: f64| ((n.floor() as u32) / 2 * 2).max(2);
+    (
+        even(source_width as f64 * scale),
+        even(source_height as f64 * scale),
+    )
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -269,6 +298,14 @@ pub(crate) fn quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fits_landscape_and_portrait_sources_inside_bounds() {
+        assert_eq!(fit_dimensions(3840, 2160, 1920, 1080), (3840, 2160));
+        assert_eq!(fit_dimensions(3840, 2160, 1440, 1080), (2880, 2160));
+        assert_eq!(fit_dimensions(1920, 1080, 1080, 1920), (606, 1080));
+        assert_eq!(fit_dimensions(1920, 1080, 0, 0), (1920, 1080));
+    }
 
     #[test]
     fn command_preserves_paths_as_single_arguments() {

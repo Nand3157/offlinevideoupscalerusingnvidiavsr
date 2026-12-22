@@ -18,6 +18,10 @@ Use a supported NVIDIA RTX GPU and current NVIDIA driver for NGX VSR. In **Tools
 4. Use **Compare** for synchronized frame extraction, stepping, zoom and fullscreen. Playback samples frames at approximately five updates per second and depends on extraction speed.
 5. Use **Combine** to join completed outputs in queue order. Stream copy requires compatible streams. Normalization re-encodes SDR video.
 
+In **Export settings**, click the width or height field to type a value and press Enter. With aspect fitting enabled, the other dimension follows the selected video's display ratio. Resolution presets fit within their bounds for each source. This requires ffprobe metadata.
+
+Use **Auto** beside supported quality controls or **Auto all video quality** for source-based settings. Automatic denoising and debanding use conservative bitrate heuristics. Automatic scene quality scans each full export and requires FFmpeg and ffprobe.
+
 **Video quality** includes scene detection, per-scene quality, deinterlacing, denoising, debanding and SSIM/PSNR against a scaled reference. **Performance** shows GPU telemetry, benchmarks and export history. **Presets** stores and imports settings. All processing stays on the computer. Tool downloads contact the named distributors.
 
 ## Build
@@ -40,3 +44,4 @@ GPUI 0.3.0 and its macros are vendored with small stable-Rust compatibility chan
 - **FFmpeg unavailable** — configure both `ffmpeg.exe` and `ffprobe.exe`. Frame comparison, scene analysis and combining require them.
 - **Output already exists** — select a new filename. Check write access to the output folder and available disk space.
 - **Download fails** — check internet access and retry from Tools. Installer download errors are recorded in `%LOCALAPPDATA%\VSR Studio\tool-install-error.txt`.
+- **Unexpected crash** — check `%LOCALAPPDATA%\VSR Studio\gpui-crash.log` for a Rust panic report, if one was recorded.

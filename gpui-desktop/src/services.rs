@@ -82,6 +82,7 @@ pub fn load_tools() -> Tools {
 }
 pub fn default_options() -> Options {
     Options {
+        auto_mask: 0,
         width: 3840,
         height: 2160,
         algorithm: "ngx-vsr".into(),
@@ -122,6 +123,8 @@ pub struct Job {
     pub target: String,
     pub status: String,
     pub metadata: String,
+    #[serde(default)]
+    pub info: SourceInfo,
     pub result: Option<String>,
     pub preview_start: f64,
 }
@@ -138,6 +141,7 @@ impl Job {
             target: target.to_string_lossy().into_owned(),
             status: "Queued".into(),
             metadata: String::new(),
+            info: SourceInfo::default(),
             result: None,
             preview_start: 0.0,
         }
@@ -157,10 +161,13 @@ pub struct History {
     pub status: String,
 }
 pub enum Event {
+    Picked(Picker, Vec<PathBuf>),
+    PickError,
+    Scanned(Vec<String>),
     Log(String),
     Progress(f64),
     Job(Job),
-    Metadata(String, String),
+    Metadata(String, String, SourceInfo),
     Finished(Result<String>),
     Tools(Tools),
     Frames(String, String),
@@ -170,6 +177,27 @@ pub enum Event {
     Gpu(String),
     Benchmark(Vec<String>),
     Preflight(String),
+}
+
+#[derive(Clone)]
+pub enum Picker {
+    Videos,
+    Folder,
+    Output(String, String),
+    Tool(&'static str),
+    Merge(bool),
+    SavePreset,
+    ImportPreset,
+    ExportPreset(Preset),
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct SourceInfo {
+    pub width: u32,
+    pub height: u32,
+    pub interlaced: bool,
+    pub bitrate: u64,
+    pub fps: f64,
 }
 pub fn scan_folder(folder: &Path) -> Vec<String> {
     WalkDir::new(folder)
@@ -209,7 +237,7 @@ pub fn probe(exe: &str, file: &str) -> Result<Value> {
     }
     serde_json::from_slice(&p.stdout).map_err(err)
 }
-pub fn metadata(exe: &str, file: &str) -> Result<String> {
+pub fn metadata(exe: &str, file: &str) -> Result<(String, SourceInfo)> {
     let v = probe(exe, file)?;
     let streams = v["streams"].as_array().ok_or("No streams.")?;
     let video = streams
@@ -239,15 +267,42 @@ pub fn metadata(exe: &str, file: &str) -> Result<String> {
         .map(|k| video[k].as_str().unwrap_or("?"))
         .collect::<Vec<_>>()
         .join("/");
-    Ok(format!(
-        "{} × {}  ·  {}  ·  {} fps  ·  {}  ·  {} audio  ·  {}",
-        video["width"],
-        video["height"],
-        video["codec_name"].as_str().unwrap_or("?"),
-        fps,
-        duration,
-        audio,
-        color
+    let coded_width = video["width"].as_u64().unwrap_or(0) as u32;
+    let sar = video["sample_aspect_ratio"]
+        .as_str()
+        .and_then(|s| s.split_once(':'))
+        .and_then(|(a, b)| Some(a.parse::<f64>().ok()? / b.parse::<f64>().ok()?))
+        .filter(|n| n.is_finite() && *n > 0. && *n <= 10.)
+        .unwrap_or(1.);
+    let info = SourceInfo {
+        width: (coded_width as f64 * sar).round() as u32,
+        height: video["height"].as_u64().unwrap_or(0) as u32,
+        interlaced: matches!(
+            video["field_order"].as_str(),
+            Some("tt" | "bb" | "tb" | "bt")
+        ),
+        bitrate: video["bit_rate"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0),
+        fps: rate
+            .split_once('/')
+            .and_then(|(a, b)| Some(a.parse::<f64>().ok()? / b.parse::<f64>().ok()?))
+            .filter(|n| n.is_finite() && *n > 0.)
+            .unwrap_or(24.),
+    };
+    Ok((
+        format!(
+            "{} × {}  ·  {}  ·  {} fps  ·  {}  ·  {} audio  ·  {}",
+            video["width"],
+            video["height"],
+            video["codec_name"].as_str().unwrap_or("?"),
+            fps,
+            duration,
+            audio,
+            color
+        ),
+        info,
     ))
 }
 fn read_log<R: Read + Send + 'static>(mut stream: R, tx: Sender<Event>) {
@@ -305,9 +360,31 @@ pub fn encode(
         PathBuf::from(&job.target)
     };
     core::validate_target(&target)?;
+    if job.info.width == 0 && !tools.ffprobe.is_empty() {
+        if let Ok((_, info)) = metadata(&tools.ffprobe, &job.source) {
+            job.info = info;
+        }
+    }
+    options = resolve_options(options, &job.info);
     options.preview = preview;
     if options.scene_source.as_deref() != Some(job.source.as_str()) {
         options.scenes.clear();
+    }
+    if options.auto_mask & core::AUTO_SCENES != 0 && !preview {
+        if tools.ffmpeg.is_empty() || tools.ffprobe.is_empty() {
+            return Err("Automatic scene quality requires FFmpeg and ffprobe.".into());
+        }
+        let _ = tx.send(Event::Log(
+            "Analyzing scenes for automatic quality…\n".into(),
+        ));
+        options.scenes = scenes(tools, &job.source, 10., options.cq, cancel)?;
+        for zone in &mut options.scenes {
+            if zone.end - zone.start < 3. {
+                zone.quality = (options.cq - 1.).max(0.);
+            }
+        }
+        options.scene_source = Some(job.source.clone());
+        options.rate_mode = "quality".into();
     }
     let temp = target.with_file_name(format!(
         ".{}.partial.{}",
@@ -357,6 +434,36 @@ pub fn encode(
     job.result = Some(target.to_string_lossy().into_owned());
     job.preview_start = if preview { options.start } else { 0.0 };
     Ok(job)
+}
+
+pub fn resolve_options(mut o: Options, info: &SourceInfo) -> Options {
+    if o.aspect == "fit" {
+        (o.width, o.height) = core::fit_dimensions(o.width, o.height, info.width, info.height);
+    }
+    let pixels = info.width as u64 * info.height as u64;
+    let low_bitrate = pixels > 0
+        && info.fps > 0.
+        && info.bitrate > 0
+        && (info.bitrate as f64 / pixels as f64 / info.fps) < 0.065;
+    if o.auto_mask & core::AUTO_VSR != 0 {
+        o.quality = if pixels >= 2_073_600 { 3 } else { 4 };
+    }
+    if o.auto_mask & core::AUTO_STRENGTH != 0 {
+        o.strength = if low_bitrate { 0.5 } else { 0.7 };
+    }
+    if o.auto_mask & core::AUTO_CQ != 0 {
+        o.cq = if pixels >= 8_294_400 { 20. } else { 18. };
+    }
+    if o.auto_mask & core::AUTO_DEINT != 0 {
+        o.deinterlace = if info.interlaced { "auto" } else { "off" }.into();
+    }
+    if o.auto_mask & core::AUTO_DENOISE != 0 {
+        o.denoise = if low_bitrate { 0.5 } else { 0. };
+    }
+    if o.auto_mask & core::AUTO_DEBAND != 0 {
+        o.deband = if low_bitrate { 3 } else { 0 };
+    }
+    o
 }
 pub fn queue(
     jobs: Vec<Job>,
