@@ -30,6 +30,7 @@ import FrameCompare from "./FrameCompare";
 import PerformancePanel from "./PerformancePanel";
 import QualityPanel from "./QualityPanel";
 import ToolSetup from "./ToolSetup";
+import MergePanel from "./MergePanel";
 import type { Options } from "./types";
 
 type Tools = { nvencc: string; ffmpeg: string; ffprobe: string };
@@ -117,6 +118,7 @@ function App() {
   const [about, setAbout] = useState(false);
   const [performance, setPerformance] = useState(false);
   const [qualityPanel, setQualityPanel] = useState(false);
+  const [mergePanel, setMergePanel] = useState(false);
   const [report, setReport] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
@@ -143,6 +145,16 @@ function App() {
   }, []);
   const updateJob = useCallback((id: string, patch: Partial<Job>) =>
     updateJobs(list => list.map(j => j.id === id ? { ...j, ...patch } : j)), [updateJobs]);
+  const moveJob = (id: string, delta: number) => {
+    if (busy) return;
+    updateJobs(list => {
+      const i = list.findIndex(j => j.id === id);
+      const to = i + delta;
+      if (i < 0 || to < 0 || to >= list.length) return list;
+      const next = [...list]; [next[i], next[to]] = [next[to], next[i]];
+      return next;
+    });
+  };
   useEffect(() => { toolsRef.current = tools; }, [tools]);
   useEffect(() => {
     invoke<Tools>("load_tools").then(t => {
@@ -410,6 +422,13 @@ function App() {
               </Stack>
             </Box>)}
           </Paper>
+          <Paper variant="outlined" sx={{ ...panel, p: 2 }}>
+            <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={2}>
+              <Box><Typography fontWeight={700}>Combine exports</Typography>
+                <Typography variant="body2" color="text.secondary">Reorder the queue and join completed videos in playback order.</Typography></Box>
+              <Button variant="outlined" disabled={busy || !jobs.length} onClick={() => setMergePanel(true)}>Arrange &amp; combine</Button>
+            </Stack>
+          </Paper>
           <Stack direction="row" gap={1} flexWrap="wrap">
             <Button variant="outlined" startIcon={<PlayArrowIcon />} disabled={!selectedJob || busy} onClick={() => start(true)}>Preview clip</Button>
             <Button variant="outlined" startIcon={<CompareIcon />} disabled={!selectedJob?.result} onClick={compare}>Compare frames</Button>
@@ -573,7 +592,7 @@ function App() {
           <Box sx={{ display: "flex", alignItems: "center", gap: 1.5 }}>
             <Box sx={{ width: 44, height: 44, display: "grid", placeItems: "center", bgcolor: colors.drop, color: "primary.main", borderRadius: 2 }}><MovieIcon /></Box>
             <Box><Typography fontWeight={750}>VSR Studio</Typography>
-              <Typography variant="caption" color="text.secondary">Rust edition · Version 2.6.0</Typography></Box>
+              <Typography variant="caption" color="text.secondary">Rust edition · Version 2.7.0</Typography></Box>
           </Box>
           <Typography variant="body2">A local desktop workspace for upscaling DRM-free videos with NVIDIA RTX Video Super Resolution and rigaya’s NVEncC.</Typography>
           <Divider />
@@ -619,6 +638,8 @@ function App() {
     {qualityPanel && <QualityPanel source={selectedJob?.source || ""} output={selectedJob?.result?.path || ""}
       start={selectedJob?.result?.start || 0} tools={tools} options={options} busy={busy}
       onApply={o => { applyOptions(o); setQualityPanel(false); }} onClose={() => setQualityPanel(false)} />}
+    {mergePanel && <MergePanel jobs={jobs} ffmpeg={tools.ffmpeg} ffprobe={tools.ffprobe} busy={busy}
+      onMove={moveJob} onClose={() => setMergePanel(false)} />}
     {performance && <PerformancePanel options={options} setOptions={applyOptions} tools={tools}
       source={selectedJob?.source || ""} output={selectedJob?.output || ""} busy={busy}
       onClose={() => setPerformance(false)} onQueue={async (source, output) => {

@@ -16,3 +16,9 @@ rust-desktop/src-tauri/icons/android/
 rust-desktop/src-tauri/icons/ios/
 VSR-Studio-Rust-2.0.*.exe
 VSR-Studio-Rust-2.0.*.zip
+
+# Published Windows builds live in GitHub Releases
+/VSR-Studio-Rust-*.exe
+/VSR-Studio-Rust-*.zip
+/dist/*.exe
+/release-artifacts/

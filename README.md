@@ -2,13 +2,13 @@
 
 ## Rust and Material UI edition
 
-The [Rust desktop edition](rust-desktop/README.md) uses Tauri, React and Material UI. Windows builds are available as `VSR-Studio-Rust-2.6.0-Setup.exe` and `VSR-Studio-Rust-2.6.0-Portable.zip`. Video quality analysis adds scene detection, per-scene quality, deinterlacing, denoising, debanding and SSIM/PSNR. The comparison viewer includes synchronized zoomable playback. Export & performance includes GPU telemetry, recommendations, size estimates, presets, history and VSR benchmarking. The comparison viewer supports fullscreen, side-by-side and wipe views. The original Python edition remains available below.
+The [Rust desktop edition](rust-desktop/README.md) uses Tauri, React and Material UI. Download Windows installers and portable builds from [GitHub Releases](https://github.com/Nand3157/offlinevideoupscalerusingnvidiavsr/releases). Video quality analysis adds scene detection, per-scene quality, deinterlacing, denoising, debanding and SSIM/PSNR. The comparison viewer includes synchronized zoomable playback. Export & performance includes GPU telemetry, recommendations, size estimates, presets, history and VSR benchmarking. The comparison viewer supports fullscreen, side-by-side and wipe views. The original Python edition remains available below.
 
 NVEncC and the GPU determine video encoding throughput. The Rust edition changes the desktop application runtime.
 
 ## Windows installer
 
-Run `VSR-Studio-Setup-1.0.4.exe` to install for the current user. The installer uses the local application data Programs folder and adds a Start menu shortcut and an uninstall entry. A desktop shortcut is optional. NVIDIA drivers and optional FFmpeg tools are configured separately.
+For the Python edition, download `VSR-Studio-Setup-1.0.4.exe` from [GitHub Releases](https://github.com/Nand3157/offlinevideoupscalerusingnvidiavsr/releases) to install for the current user. The installer uses the local application data Programs folder and adds a Start menu shortcut and an uninstall entry. A desktop shortcut is optional. NVIDIA drivers and optional FFmpeg tools are configured separately.
 
 ## Download NVEncC
 
@@ -20,7 +20,7 @@ To rebuild, install Inno Setup 6, run `build.ps1` to produce the application exe
 
 ## Windows executable
 
-Run `dist\VSR Studio.exe` from the built distribution. No Python installation is needed to run the executable. Configure NVEncC and optional FFmpeg tools in Tool settings, or place them in a `tools` folder beside the executable. NVIDIA drivers and the required NVEncC runtime DLLs remain external prerequisites.
+Build the Python edition locally or download its portable executable from [GitHub Releases](https://github.com/Nand3157/offlinevideoupscalerusingnvidiavsr/releases). No Python installation is needed to run the executable. Configure NVEncC and optional FFmpeg tools in Tool settings, or place them in a `tools` folder beside the executable. NVIDIA drivers and the required NVEncC runtime DLLs remain external prerequisites.
 
 To rebuild on Windows, run `powershell -ExecutionPolicy Bypass -File .\build.ps1` from this folder. The resulting single-file GUI executable is written to `dist\VSR Studio.exe`.
 

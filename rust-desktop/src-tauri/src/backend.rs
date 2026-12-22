@@ -706,6 +706,123 @@ pub async fn comparison_playback(app: AppHandle, ffmpeg: String, source: String,
         Ok(format!("data:video/mp4;base64,{}", STANDARD.encode(bytes)))
     }).await
 }
+
+fn merge_probe(ffprobe: &str, file: &str) -> Result<Value> {
+    let p = output(ffprobe, &["-v","error","-show_streams","-show_format","-show_data_hash","sha256","-of","json",file])?;
+    if !p.status.success() { return Err(String::from_utf8_lossy(&p.stderr).into_owned()); }
+    serde_json::from_slice(&p.stdout).map_err(err)
+}
+
+fn stream_signature(data: &Value) -> Vec<Value> {
+    let keys = ["codec_type","codec_name","profile","width","height","pix_fmt","time_base",
+        "r_frame_rate","sample_rate","channels","channel_layout","extradata_hash",
+        "color_range","color_space","color_transfer","color_primaries"];
+    data["streams"].as_array().into_iter().flatten().map(|s|
+        Value::Array(keys.iter().map(|k| s[*k].clone()).collect())).collect()
+}
+
+fn concat_line(path: &str) -> String {
+    format!("file '{}'\n", path.replace('\\', "/").replace('\'', "'\\''"))
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MergeProgress { percent: f64 }
+
+#[tauri::command]
+pub async fn merge_exports(app: AppHandle, ffmpeg: String, ffprobe: String, files: Vec<String>,
+                           target: String, mode: String) -> Result<String> {
+    if files.len() < 2 || files.len() > 50 || !["copy","normalize"].contains(&mode.as_str()) {
+        return Err("Select 2–50 completed exports and a merge mode.".into());
+    }
+    let target_path = PathBuf::from(&target);
+    validate_target(&target_path)?;
+    if files.iter().any(|p| !Path::new(p).is_file()) { return Err("A selected export is missing.".into()); }
+    let task_app = app.clone();
+    analysis_task(app, move |state| {
+        let probes: Vec<Value> = files.iter().map(|p| merge_probe(&ffprobe, p)).collect::<Result<_>>()?;
+        let videos: Vec<&Value> = probes.iter().map(video_stream).collect::<Result<_>>()?;
+        let duration = probes.iter().filter_map(|p| p["format"]["duration"].as_str()?.parse::<f64>().ok())
+            .filter(|n| n.is_finite() && *n > 0.0).sum::<f64>();
+        let dir = tempfile::tempdir().map_err(err)?;
+        let temp = target_path.with_file_name(format!(".{}.partial.{}", uuid::Uuid::new_v4(),
+            target_path.extension().unwrap().to_string_lossy()));
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.args(["-hide_banner","-nostdin","-v","error","-n","-progress","pipe:1"]);
+        if mode == "copy" {
+            let signature = stream_signature(&probes[0]);
+            if probes.iter().skip(1).any(|p| stream_signature(p) != signature) {
+                return Err("Streams differ. Choose Normalize for SDR exports, or export matching codecs, dimensions, frame rates and audio tracks.".into());
+            }
+            let list = dir.path().join("inputs.txt");
+            let contents: String = files.iter().map(|p| concat_line(p)).collect();
+            fs::write(&list, contents).map_err(err)?;
+            cmd.args(["-f","concat","-safe","0","-i"]).arg(list).args(["-map","0","-c","copy"]);
+        } else {
+            if videos.iter().any(|v| ["smpte2084","arib-std-b67"].contains(&v["color_transfer"].as_str().unwrap_or("")) ||
+                v["side_data_list"].as_array().map(|l| l.iter().any(|s| s["side_data_type"].as_str()
+                    .unwrap_or("").to_ascii_lowercase().contains("dovi"))).unwrap_or(false)) {
+                return Err("Normalize uses SDR 8-bit output. Use stream copy for HDR or Dolby Vision exports.".into());
+            }
+            let w = videos[0]["width"].as_u64().ok_or("Missing width.")?;
+            let h = videos[0]["height"].as_u64().ok_or("Missing height.")?;
+            if w < 2 || h < 2 || w > 16384 || h > 16384 || w % 2 != 0 || h % 2 != 0 {
+                return Err("The first export must have even dimensions.".into());
+            }
+            let fps = stream_rate(videos[0]).filter(|n| n.is_finite() && *n > 0.0 && *n <= 240.0)
+                .ok_or("Missing frame rate.")?;
+            for file in &files { cmd.arg("-i").arg(file); }
+            let mut filters = Vec::new();
+            for (i, p) in probes.iter().enumerate() {
+                let seconds = p["format"]["duration"].as_str().and_then(|s| s.parse::<f64>().ok())
+                    .filter(|n| n.is_finite() && *n > 0.0).ok_or("Missing input duration.")?;
+                filters.push(format!("[{i}:v:0]scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p,setpts=PTS-STARTPTS[v{i}]"));
+                let audio = p["streams"].as_array().map(|s| s.iter().any(|v| v["codec_type"] == "audio")).unwrap_or(false);
+                filters.push(if audio {
+                    format!("[{i}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS,apad,atrim=duration={seconds}[a{i}]")
+                } else {
+                    format!("anullsrc=r=48000:cl=stereo,atrim=duration={seconds},asetpts=PTS-STARTPTS[a{i}]")
+                });
+            }
+            let inputs: String = (0..files.len()).map(|i| format!("[v{i}][a{i}]")).collect();
+            filters.push(format!("{inputs}concat=n={}:v=1:a=1[v][a]", files.len()));
+            cmd.args(["-filter_complex",&filters.join(";"),"-map","[v]","-map","[a]",
+                "-c:v","libx264","-crf","16","-preset","medium","-c:a","aac","-b:a","256k"]);
+        }
+        cmd.arg(&temp);
+        let stdout = dir.path().join("progress.log");
+        let stderr = dir.path().join("error.log");
+        cmd.stdin(Stdio::null()).stdout(Stdio::from(fs::File::create(&stdout).map_err(err)?))
+            .stderr(Stdio::from(fs::File::create(&stderr).map_err(err)?));
+        let mut child = quiet(&mut cmd).spawn().map_err(err)?;
+        let status = loop {
+            if state.benchmark_cancel.load(Ordering::SeqCst) {
+                let _ = child.kill(); let _ = child.wait();
+                let _ = fs::remove_file(&temp); return Err("Merge cancelled.".into());
+            }
+            if duration > 0.0 {
+                if let Ok(log) = fs::read_to_string(&stdout) {
+                    if let Some(us) = log.lines().rev().find_map(|l| l.strip_prefix("out_time_us=")?.parse::<f64>().ok()) {
+                        let _ = task_app.emit("merge-progress", MergeProgress { percent:(us / 1_000_000.0 / duration * 100.0).clamp(0.0,99.0) });
+                    }
+                }
+            }
+            if let Some(s) = child.try_wait().map_err(err)? { break s; }
+            thread::sleep(Duration::from_millis(300));
+        };
+        if !status.success() {
+            let detail = fs::read_to_string(stderr).unwrap_or_default();
+            let _ = fs::remove_file(&temp);
+            return Err(format!("FFmpeg merge failed. {detail}"));
+        }
+        if let Err(e) = publish(&temp, &target_path) { let _ = fs::remove_file(&temp); return Err(e); }
+        let _ = task_app.emit("merge-progress", MergeProgress { percent:100.0 });
+        Ok(target)
+    }).await
+}
+
+#[tauri::command]
+pub fn cancel_merge(state: State<'_, Runtime>) { state.benchmark_cancel.store(true, Ordering::SeqCst); }
 fn video_stream(v: &Value) -> Result<&Value> {
     v["streams"].as_array().and_then(|a| a.iter().find(|s| s["codec_type"] == "video"))
         .ok_or_else(|| "No video stream found.".into())
@@ -1033,6 +1150,12 @@ mod tests {
         assert_eq!(zones.len(), 3);
         assert_eq!((zones[1].start, zones[1].end), (0.5, 1.0));
         assert!(scene_zones("", f64::NAN, 22.0).is_err());
+    }
+    #[test] fn merge_paths_and_signatures() {
+        assert_eq!(concat_line("C:\\Videos\\it's.mp4"), "file 'C:/Videos/it'\\''s.mp4'\n");
+        let a = serde_json::json!({"streams":[{"codec_type":"video","codec_name":"hevc","width":1920}]});
+        let b = serde_json::json!({"streams":[{"codec_type":"video","codec_name":"hevc","width":3840}]});
+        assert_ne!(stream_signature(&a), stream_signature(&b));
     }
     #[test] fn quality_filters_and_scene_zones_are_validated() {
         let mut o = options();
