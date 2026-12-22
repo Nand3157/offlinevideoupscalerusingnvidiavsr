@@ -4,6 +4,14 @@ Changes to VSR Studio are listed by release. Windows installers and portable bui
 
 ## [Unreleased]
 
+## [3.0.0]
+
+- Added a native Rust desktop edition using GPUI, with four themes and no React or WebView requirement.
+- Added native queue, export, quality, comparison, combining, performance, preset and tool panels.
+- Added per-user setup and portable Windows builds, with optional NVEncC and FFmpeg/ffprobe downloads during setup.
+- Added runtime diagnostics and a one-click Lanczos fallback for VSR testing.
+- Kept the Tauri/Material UI edition available in `rust-desktop`.
+
 ## [2.7.0]
 
 - Added an Arrange & combine panel for reordering the queue and joining completed exports.
