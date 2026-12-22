@@ -8,7 +8,7 @@
 [Setup]
 AppId={{EBA4328D-2E0F-47E1-BA75-97B4AC2DB841}
 AppName=VSR Studio GPUI
-AppVersion=3.0.0
+AppVersion=3.0.1
 AppPublisher=VSR Studio
 DefaultDirName={localappdata}\Programs\VSR Studio GPUI
 DefaultGroupName=VSR Studio GPUI
@@ -16,7 +16,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#OutputPath}
-OutputBaseFilename=VSR-Studio-GPUI-3.0.0-Setup
+OutputBaseFilename=VSR-Studio-GPUI-3.0.1-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -47,16 +47,18 @@ var
   ExitCode: Integer;
 begin
   if CurStep = ssPostInstall then begin
-    Params := '--install-tools';
+    Params := '--setup-tools-ui';
     if WizardIsTaskSelected('nvenc') then Params := Params + ' --nvenc';
     if WizardIsTaskSelected('ffmpeg') then Params := Params + ' --ffmpeg';
     if WizardIsTaskSelected('nvenc') or WizardIsTaskSelected('ffmpeg') then begin
-      WizardForm.StatusLabel.Caption := 'Downloading selected local tools. Please wait...';
-      if not Exec(ExpandConstant('{app}\VSR Studio GPUI.exe'), Params, '', SW_HIDE,
+      WizardForm.StatusLabel.Caption := 'Complete optional tool setup in the separate window.';
+      WizardForm.ProgressGauge.Visible := False;
+      if not Exec(ExpandConstant('{app}\VSR Studio GPUI.exe'), Params, '', SW_SHOWNORMAL,
         ewWaitUntilTerminated, ExitCode) then
         MsgBox('Tool setup could not start. Use Tools inside VSR Studio.', mbInformation, MB_OK)
-      else if ExitCode <> 0 then
-        MsgBox('Tool setup failed. See %LOCALAPPDATA%\VSR Studio\tool-install-error.txt or use Tools inside VSR Studio.', mbInformation, MB_OK);
+      else if (ExitCode <> 0) and (ExitCode <> 2) then
+        MsgBox('Tool setup did not complete. You can retry in Tools inside VSR Studio.', mbInformation, MB_OK);
+      WizardForm.ProgressGauge.Visible := True;
     end;
   end;
 end;

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod core;
 mod services;
+mod setup;
 mod ui;
 
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
@@ -8,6 +9,12 @@ use gpui_platform::application;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--setup-tools-ui") {
+        setup::run(
+            args.iter().any(|a| a == "--nvenc"),
+            args.iter().any(|a| a == "--ffmpeg"),
+        );
+    }
     if args.iter().any(|a| a == "--install-tools") {
         let nv = args.iter().any(|a| a == "--nvenc");
         let ff = args.iter().any(|a| a == "--ffmpeg");

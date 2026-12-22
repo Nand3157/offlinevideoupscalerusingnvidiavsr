@@ -6,6 +6,11 @@ Changes to VSR Studio are listed by release. Windows installers and portable bui
 
 - Removed the retired Python and Tauri editions from the default branch. The native GPUI edition is now the sole application.
 
+## [3.0.1]
+
+- Added a tool setup window with download progress, status and cancellation during Windows installation.
+- Cancelled optional downloads can be retried from Tools after installation.
+
 ## [3.0.0]
 
 - Added a native Rust desktop edition using GPUI, with four themes and no React or WebView requirement.

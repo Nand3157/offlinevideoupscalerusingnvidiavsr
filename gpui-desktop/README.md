@@ -6,6 +6,8 @@ Native Windows desktop edition written in Rust with GPUI. The application render
 
 Download the GPUI setup or portable ZIP from [GitHub Releases](https://github.com/Nand3157/offlinevideoupscalerusingnvidiavsr/releases). Setup installs for the current user under Local AppData and offers optional NVEncC and FFmpeg/ffprobe downloads. An internet connection is needed for these downloads. The portable edition can download or locate the same tools from **Tools**.
 
+The installer opens a separate tool setup window with status, progress and **Cancel download**. Cancelling stops the optional download and leaves the app installed. Retry later from **Tools**.
+
 Use a supported NVIDIA RTX GPU and current NVIDIA driver for NGX VSR. In **Tools**, run the runtime checks and test a short preview. DLL discovery alone cannot establish that VSR works. If initialization fails, check the process log, install a current NVEncC release with its accompanying DLLs, update the NVIDIA driver, or select **Use Lanczos for testing**.
 
 ## Workflow

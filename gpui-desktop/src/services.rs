@@ -415,25 +415,39 @@ fn output(exe: &str, args: &[&str]) -> Result<std::process::Output> {
     }
     Ok(p)
 }
-fn client() -> Result<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
+fn client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
         .user_agent("VSR-Studio-GPUI")
+        .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(900))
         .build()
         .map_err(err)
+}
+
+fn wait_cancel<T>(
+    runtime: &tokio::runtime::Runtime,
+    cancel: &AtomicBool,
+    future: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    runtime.block_on(async {
+        let mut future = std::pin::pin!(future);
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return Err("Download cancelled.".into());
+            }
+            if let Ok(result) = tokio::time::timeout(Duration::from_millis(100), &mut future).await
+            {
+                return result;
+            }
+        }
+    })
 }
 fn extractor() -> Result<PathBuf> {
     let dir = root().join("tools").join("7zip");
     fs::create_dir_all(&dir).map_err(err)?;
     for (name, bytes) in [
-        (
-            "7z.exe",
-            include_bytes!("../vendor/7zip/7z.exe").as_slice(),
-        ),
-        (
-            "7z.dll",
-            include_bytes!("../vendor/7zip/7z.dll").as_slice(),
-        ),
+        ("7z.exe", include_bytes!("../vendor/7zip/7z.exe").as_slice()),
+        ("7z.dll", include_bytes!("../vendor/7zip/7z.dll").as_slice()),
         (
             "License.txt",
             include_bytes!("../vendor/7zip/License.txt").as_slice(),
@@ -453,6 +467,10 @@ pub fn install_tools(
     tx: &Sender<Event>,
 ) -> Result<Tools> {
     let client = client()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(err)?;
     let root = root().join("tools");
     fs::create_dir_all(&root).map_err(err)?;
     for kind in [("NVEncC", nv), ("FFmpeg", ff)]
@@ -460,15 +478,24 @@ pub fn install_tools(
         .filter(|x| x.1)
         .map(|x| x.0)
     {
+        let _ = tx.send(Event::Progress(-1.));
+        let _ = tx.send(Event::Log(format!("Connecting to download {kind}...")));
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Download cancelled.".into());
+        }
         let (url, digest) = if kind == "NVEncC" {
-            let data: Value = client
-                .get("https://api.github.com/repos/rigaya/NVEnc/releases/latest")
-                .send()
-                .map_err(err)?
-                .error_for_status()
-                .map_err(err)?
-                .json()
-                .map_err(err)?;
+            let data: Value = wait_cancel(&runtime, cancel, async {
+                client
+                    .get("https://api.github.com/repos/rigaya/NVEnc/releases/latest")
+                    .send()
+                    .await
+                    .map_err(err)?
+                    .error_for_status()
+                    .map_err(err)?
+                    .json()
+                    .await
+                    .map_err(err)
+            })?;
             let a = data["assets"]
                 .as_array()
                 .and_then(|a| {
@@ -491,18 +518,22 @@ pub fn install_tools(
             (url, hash)
         } else {
             let url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.7z";
-            let hash = client
-                .get(format!("{url}.sha256"))
-                .send()
-                .map_err(err)?
-                .error_for_status()
-                .map_err(err)?
-                .text()
-                .map_err(err)?
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_string();
+            let hash = wait_cancel(&runtime, cancel, async {
+                client
+                    .get(format!("{url}.sha256"))
+                    .send()
+                    .await
+                    .map_err(err)?
+                    .error_for_status()
+                    .map_err(err)?
+                    .text()
+                    .await
+                    .map_err(err)
+            })?
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_string();
             (url.into(), hash)
         };
         if digest.len() != 64 || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -513,36 +544,38 @@ pub fn install_tools(
             .tempdir_in(&root)
             .map_err(err)?;
         let archive = temp.path().join("release.7z");
-        let mut response = client
-            .get(url)
-            .send()
-            .map_err(err)?
-            .error_for_status()
-            .map_err(err)?;
+        let _ = tx.send(Event::Log(format!("Downloading {kind}...")));
+        let mut response = wait_cancel(&runtime, cancel, async {
+            client
+                .get(url)
+                .send()
+                .await
+                .map_err(err)?
+                .error_for_status()
+                .map_err(err)
+        })?;
         let size = response.content_length().unwrap_or(0);
         let mut file = fs::File::create(&archive).map_err(err)?;
         let mut hash = Sha256::new();
         let mut count = 0u64;
-        let mut buf = [0u8; 65536];
         loop {
-            if cancel.load(Ordering::SeqCst) {
-                return Err("Download cancelled.".into());
-            }
-            let n = response.read(&mut buf).map_err(err)?;
-            if n == 0 {
-                break;
-            }
-            count += n as u64;
+            let chunk = wait_cancel(&runtime, cancel, async {
+                response.chunk().await.map_err(err)
+            })?;
+            let Some(chunk) = chunk else { break };
+            count += chunk.len() as u64;
             if count > 400 * 1024 * 1024 {
                 return Err("Download exceeds size limit.".into());
             }
-            file.write_all(&buf[..n]).map_err(err)?;
-            hash.update(&buf[..n]);
+            file.write_all(&chunk).map_err(err)?;
+            hash.update(&chunk);
             if size > 0 {
                 let _ = tx.send(Event::Progress((count * 100 / size).min(100) as f64));
             }
         }
         drop(file);
+        let _ = tx.send(Event::Log(format!("Verifying and extracting {kind}...")));
+        let _ = tx.send(Event::Progress(-1.));
         if format!("{:x}", hash.finalize()) != digest.to_ascii_lowercase()
             || (size > 0 && size != count)
         {
@@ -575,15 +608,26 @@ pub fn install_tools(
             }
         }
         let unpack = temp.path().join("unpacked");
-        let status = quiet(&mut Command::new(zip))
+        let mut child = quiet(&mut Command::new(zip))
             .arg("x")
             .arg(&archive)
             .arg(format!("-o{}", unpack.display()))
             .args(["-y", "-bd"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
+            .spawn()
             .map_err(err)?;
+        let status = loop {
+            if cancel.load(Ordering::SeqCst) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Download cancelled.".into());
+            }
+            if let Some(status) = child.try_wait().map_err(err)? {
+                break status;
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
         if !status.success() {
             return Err("Archive extraction failed.".into());
         }
@@ -622,6 +666,7 @@ pub fn install_tools(
         }
         write_json("tools.json", &tools)?;
         let _ = tx.send(Event::Tools(tools.clone()));
+        let _ = tx.send(Event::Progress(100.));
     }
     Ok(tools)
 }
