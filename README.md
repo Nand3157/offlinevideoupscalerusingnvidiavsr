@@ -1,5 +1,7 @@
 # VSR Studio
 
+See the [changelog](CHANGELOG.md) for version history and [GitHub Releases](https://github.com/Nand3157/offlinevideoupscalerusingnvidiavsr/releases) for Windows downloads.
+
 ## Rust and Material UI edition
 
 The [Rust desktop edition](rust-desktop/README.md) uses Tauri, React and Material UI. Download Windows installers and portable builds from [GitHub Releases](https://github.com/Nand3157/offlinevideoupscalerusingnvidiavsr/releases). Video quality analysis adds scene detection, per-scene quality, deinterlacing, denoising, debanding and SSIM/PSNR. The comparison viewer includes synchronized zoomable playback. Export & performance includes GPU telemetry, recommendations, size estimates, presets, history and VSR benchmarking. The comparison viewer supports fullscreen, side-by-side and wipe views. The original Python edition remains available below.

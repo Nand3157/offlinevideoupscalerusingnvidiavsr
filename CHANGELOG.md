@@ -1,0 +1,64 @@
+# Changelog
+
+Changes to VSR Studio are listed by release. Windows installers and portable builds are available on [GitHub Releases](https://github.com/Nand3157/offlinevideoupscalerusingnvidiavsr/releases).
+
+## [Unreleased]
+
+## [2.7.0]
+
+- Added an Arrange & combine panel for reordering the queue and joining completed exports.
+- Added fast stream copying for matching exports and SDR normalization for mixed sizes and frame rates.
+- Moved Windows downloads to GitHub Releases and removed published binaries from the repository tree.
+
+## [2.6.0]
+
+- Added optional NVEncC and FFmpeg/ffprobe downloads during Windows installation.
+- Added FFmpeg/ffprobe downloads to Tool settings and automatic path saving in the setup wizard.
+
+## [2.5.1]
+
+- Added Natural, Maximum detail, Gentle VSR and Faster preview quality profiles.
+- Updated default encoding settings to HEVC 10-bit, VBR 18, P6, spatial AQ and lookahead.
+- Expanded color metadata preservation and updated automatic recommendations.
+
+## [2.5.0]
+
+- Added scene detection and per-scene quality settings for full exports.
+- Added deinterlacing, noise reduction and debanding controls.
+- Added SSIM/PSNR measurement and synchronized, zoomable comparison playback.
+
+## [2.4.0]
+
+- Added the GPU dashboard, automatic settings recommendations and output size estimates.
+- Added export history, preset import/export and VSR benchmarking.
+
+## [2.3.0]
+
+- Added fullscreen comparison with side-by-side and wipe views, zoom, pan and frame stepping.
+
+## [2.2.0]
+
+- Added aspect-ratio controls, MKV/MP4 output selection and VBR quality controls.
+- Expanded advanced encoding, audio, subtitle and chapter settings.
+
+## [2.1.0]
+
+- Added the Rust desktop edition with Tauri, React and Material UI.
+- Added persistent interface themes and an About panel.
+
+## [1.0.4]
+
+- Fixed BCJ2 archive extraction by bundling 7-Zip in the Python edition.
+
+## [1.0.2]
+
+- Added the official NVEncC download option to Tool settings.
+- Updated the per-user Windows installer and portable build.
+
+## [1.0.1]
+
+- Added a per-user Windows installer and portable executable.
+
+## [python-portable]
+
+- Initial portable Python desktop build with local queue and export controls.
