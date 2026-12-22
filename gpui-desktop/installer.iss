@@ -30,7 +30,7 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 
 [Files]
 Source: "{#AppExe}"; DestDir: "{app}"; DestName: "VSR Studio GPUI.exe"; Flags: ignoreversion
-Source: "..\vendor\7zip\License.txt"; DestDir: "{app}\licenses\7-Zip"; Flags: ignoreversion
+Source: "vendor\7zip\License.txt"; DestDir: "{app}\licenses\7-Zip"; Flags: ignoreversion
 Source: "vendor\gpui\LICENSE*"; DestDir: "{app}\licenses\GPUI"; Flags: ignoreversion
 
 [Icons]

@@ -12,9 +12,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Update release notes
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          python scripts/release_notes.py "$RELEASE_TAG" > release-notes.md
-          gh release edit "$RELEASE_TAG" --notes-file release-notes.md
+          ./scripts/release-notes.ps1 -Tag $env:RELEASE_TAG | Set-Content -Encoding utf8 release-notes.md
+          gh release edit $env:RELEASE_TAG --notes-file release-notes.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -14,5 +14,5 @@ $exe = (Resolve-Path "$PSScriptRoot\target\release\vsr-studio-gpui.exe").Path
 & $InnoCompiler "/DAppExe=$exe" "/DOutputPath=$output" "$PSScriptRoot\installer.iss"
 if ($LASTEXITCODE -ne 0) { throw "Installer build failed." }
 $portable = Join-Path $output "VSR-Studio-GPUI-3.0.0-Portable.zip"
-Compress-Archive -LiteralPath $exe, "$PSScriptRoot\README.md", "$PSScriptRoot\..\vendor\7zip\License.txt", "$PSScriptRoot\vendor\gpui\LICENSE-APACHE" -DestinationPath $portable -Force
+Compress-Archive -LiteralPath $exe, "$PSScriptRoot\README.md", "$PSScriptRoot\vendor\7zip\License.txt", "$PSScriptRoot\vendor\gpui\LICENSE-APACHE" -DestinationPath $portable -Force
 Write-Output "Created Windows packages in $output"

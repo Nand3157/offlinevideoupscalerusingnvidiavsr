@@ -1,6 +1,0 @@
-{
-  "identifier": "default",
-  "description": "Desktop file dialogs and window interaction",
-  "windows": ["main"],
-  "permissions": ["core:default", "dialog:default", "core:window:allow-set-fullscreen", "core:window:allow-is-fullscreen"]
-}

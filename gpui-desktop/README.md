@@ -1,6 +1,6 @@
 # VSR Studio GPUI
 
-Native Windows desktop edition written in Rust with GPUI. The application renders its interface directly with GPUI and runs NVEncC, FFmpeg and ffprobe locally. The Tauri/React edition remains available in `rust-desktop`.
+Native Windows desktop edition written in Rust with GPUI. The application renders its interface directly with GPUI and runs NVEncC, FFmpeg and ffprobe locally.
 
 ## Install
 
@@ -29,7 +29,7 @@ Use 64-bit Windows, a current stable Rust toolchain, and Visual Studio 2022 C++ 
 
 The executable is `target\release\vsr-studio-gpui.exe`. To build the installer, install Inno Setup 6 and compile `installer.iss` with `ISCC.exe`. Override `AppExe` and `OutputPath` using Inno Setup's `/D` options if needed.
 
-GPUI 0.3.0 and its macros are vendored with small stable-Rust compatibility changes. Their licenses are included under `vendor`. The bundled 7-Zip extractor is covered by `../vendor/7zip/License.txt`.
+GPUI 0.3.0 and its macros are vendored with small stable-Rust compatibility changes. Their licenses are included under `vendor`. The bundled 7-Zip extractor is covered by `vendor/7zip/License.txt`.
 
 ## Troubleshooting
 

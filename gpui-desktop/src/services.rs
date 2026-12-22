@@ -428,15 +428,15 @@ fn extractor() -> Result<PathBuf> {
     for (name, bytes) in [
         (
             "7z.exe",
-            include_bytes!("../../vendor/7zip/7z.exe").as_slice(),
+            include_bytes!("../vendor/7zip/7z.exe").as_slice(),
         ),
         (
             "7z.dll",
-            include_bytes!("../../vendor/7zip/7z.dll").as_slice(),
+            include_bytes!("../vendor/7zip/7z.dll").as_slice(),
         ),
         (
             "License.txt",
-            include_bytes!("../../vendor/7zip/License.txt").as_slice(),
+            include_bytes!("../vendor/7zip/License.txt").as_slice(),
         ),
     ] {
         if !dir.join(name).is_file() {
