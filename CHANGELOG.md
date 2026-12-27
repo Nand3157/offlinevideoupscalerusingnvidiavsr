@@ -4,6 +4,11 @@ Changes to VSR Studio are listed by release. Windows installers and portable bui
 
 ## [Unreleased]
 
+## [3.0.3]
+
+- Fixed scene scans failing when more than 200 scenes are detected by grouping closely spaced cuts into editable quality zones.
+- Added an adjustable scene detection threshold for manual and automatic scans.
+
 ## [3.0.2]
 
 - Moved file dialogs and folder scanning off the GPUI thread to address crashes when adding videos.

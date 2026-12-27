@@ -22,6 +22,8 @@ In **Export settings**, click the width or height field to type a value and pres
 
 Use **Auto** beside supported quality controls or **Auto all video quality** for source-based settings. Automatic denoising and debanding use conservative bitrate heuristics. Automatic scene quality scans each full export and requires FFmpeg and ffprobe.
 
+The scene detection threshold controls sensitivity. Higher values detect fewer cuts. When a scan finds more than 200 scenes, closely spaced cuts are grouped into up to 200 editable quality zones.
+
 **Video quality** includes scene detection, per-scene quality, deinterlacing, denoising, debanding and SSIM/PSNR against a scaled reference. **Performance** shows GPU telemetry, benchmarks and export history. **Presets** stores and imports settings. All processing stays on the computer. Tool downloads contact the named distributors.
 
 ## Build

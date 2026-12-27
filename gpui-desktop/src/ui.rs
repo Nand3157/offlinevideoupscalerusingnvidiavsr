@@ -790,6 +790,9 @@ impl Studio {
             }
             "denoise" => o.denoise = (o.denoise + delta as f64 * 0.5).clamp(0., 10.),
             "deband" => o.deband = (o.deband as i32 + delta).clamp(0, 31) as u32,
+            "scene_threshold" => {
+                o.scene_threshold = (o.scene_threshold + delta as f64).clamp(1., 100.)
+            }
             "start" => o.start = (o.start + delta as f64 * 5.).clamp(0., 86400.),
             "length" => o.length = (o.length + delta as f64 * 5.).clamp(5., 120.),
             "clear_scenes" => {
@@ -940,11 +943,21 @@ impl Studio {
                     self.scene_source = j.source.clone();
                     let tools = self.tools.clone();
                     let q = self.options.cq;
+                    let threshold = self.options.scene_threshold;
                     self.status = "Detecting scenes…".into();
                     self.task(move |tx, c| {
-                        let zones = services::scenes(&tools, &j.source, 10., q, &c)?;
-                        let _ = tx.send(Event::Scenes(zones));
-                        Ok("Scene detection complete.".into())
+                        let scan = services::scenes(&tools, &j.source, threshold, q, &c)?;
+                        let message = if scan.detected > scan.zones.len() {
+                            format!(
+                                "Detected {} scenes, grouped into {} editable quality zones.",
+                                scan.detected,
+                                scan.zones.len()
+                            )
+                        } else {
+                            format!("Scene detection complete. {} zones.", scan.zones.len())
+                        };
+                        let _ = tx.send(Event::Scenes(scan.zones));
+                        Ok(message)
                     });
                 }
             }
@@ -1604,6 +1617,13 @@ impl Studio {
                 "Debanding",
                 o.deband.to_string(),
                 "Higher thresholds can soften edges.",
+                cx,
+            ))
+            .child(self.field_row(
+                "scene_threshold",
+                "Scene detection threshold",
+                format!("{:.0}", o.scene_threshold),
+                "Higher values detect fewer cuts. Closely spaced cuts are grouped when needed.",
                 cx,
             ))
             .child(

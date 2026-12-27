@@ -83,6 +83,7 @@ pub fn load_tools() -> Tools {
 pub fn default_options() -> Options {
     Options {
         auto_mask: 0,
+        scene_threshold: 10.,
         width: 3840,
         height: 2160,
         algorithm: "ngx-vsr".into(),
@@ -377,7 +378,21 @@ pub fn encode(
         let _ = tx.send(Event::Log(
             "Analyzing scenes for automatic quality…\n".into(),
         ));
-        options.scenes = scenes(tools, &job.source, 10., options.cq, cancel)?;
+        let scan = scenes(
+            tools,
+            &job.source,
+            options.scene_threshold,
+            options.cq,
+            cancel,
+        )?;
+        if scan.detected > scan.zones.len() {
+            let _ = tx.send(Event::Log(format!(
+                "Grouped {} detected scenes into {} quality zones.\n",
+                scan.detected,
+                scan.zones.len()
+            )));
+        }
+        options.scenes = scan.zones;
         for zone in &mut options.scenes {
             if zone.end - zone.start < 3. {
                 zone.quality = (options.cq - 1.).max(0.);
@@ -820,13 +835,21 @@ pub fn frame_pair(
         extract(output_file, output_time)?,
     ))
 }
+pub struct SceneScan {
+    pub zones: Vec<core::SceneZone>,
+    pub detected: usize,
+}
+
 pub fn scenes(
     tools: &Tools,
     source: &str,
     threshold: f64,
     quality: f64,
     cancel: &AtomicBool,
-) -> Result<Vec<core::SceneZone>> {
+) -> Result<SceneScan> {
+    if !(1.0..=100.0).contains(&threshold) {
+        return Err("Scene sensitivity must be between 1 and 100.".into());
+    }
     let p = probe(&tools.ffprobe, source)?;
     let duration = p["format"]["duration"]
         .as_str()
@@ -874,7 +897,7 @@ pub fn scenes(
     }
     scene_zones(&fs::read_to_string(log).map_err(err)?, duration, quality)
 }
-fn scene_zones(log: &str, duration: f64, quality: f64) -> Result<Vec<core::SceneZone>> {
+fn scene_zones(log: &str, duration: f64, quality: f64) -> Result<SceneScan> {
     if !duration.is_finite() || duration <= 0. || !quality.is_finite() {
         return Err("Invalid duration.".into());
     }
@@ -889,18 +912,61 @@ fn scene_zones(log: &str, duration: f64, quality: f64) -> Result<Vec<core::Scene
             }
         }
     }
-    if cuts.len() > 200 {
-        return Err("More than 200 scenes. Increase the threshold.".into());
-    }
+    let detected = cuts.len();
     cuts.push(duration);
-    Ok(cuts
+    if detected > 200 {
+        // Keep isolated cuts and group closely spaced cuts into shared quality zones.
+        let mut boundaries: Vec<_> = (1..detected)
+            .map(|i| (cuts[i], (cuts[i] - cuts[i - 1]).min(cuts[i + 1] - cuts[i])))
+            .collect();
+        boundaries.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.total_cmp(&b.0)));
+        boundaries.truncate(199);
+        cuts = vec![0.];
+        cuts.extend(boundaries.into_iter().map(|(time, _)| time));
+        cuts.sort_by(f64::total_cmp);
+        cuts.push(duration);
+    }
+    let zones = cuts
         .windows(2)
         .map(|w| core::SceneZone {
             start: w[0],
             end: w[1],
             quality,
         })
-        .collect())
+        .collect();
+    Ok(SceneScan { zones, detected })
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use super::scene_zones;
+
+    #[test]
+    fn groups_large_scans_without_losing_coverage() {
+        let log = (1..1000)
+            .map(|i| format!("lavfi.scd.time={i}\n"))
+            .collect::<String>();
+        let scan = scene_zones(&log, 1000., 18.).unwrap();
+        assert_eq!(scan.detected, 1000);
+        assert_eq!(scan.zones.len(), 200);
+        assert_eq!(scan.zones[0].start, 0.);
+        assert_eq!(scan.zones.last().unwrap().end, 1000.);
+        assert!(scan.zones.windows(2).all(|z| z[0].end == z[1].start));
+        assert!(scan.zones.iter().all(|z| z.end > z.start));
+    }
+
+    #[test]
+    fn keeps_small_scans_and_ignores_invalid_cuts() {
+        let scan = scene_zones(
+            "lavfi.scd.time=2\nlavfi.scd.time=NaN\nlavfi.scd.time=2\nlavfi.scd.time=5\n",
+            8.,
+            20.,
+        )
+        .unwrap();
+        assert_eq!(scan.detected, 3);
+        assert_eq!(scan.zones.len(), 3);
+        assert_eq!(scan.zones[1].start, 2.);
+    }
 }
 pub fn preflight(tools: &Tools) -> String {
     let version = if Path::new(&tools.nvencc).is_file() {

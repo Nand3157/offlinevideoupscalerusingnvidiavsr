@@ -10,6 +10,8 @@ fn err(e: impl std::fmt::Display) -> String {
 pub struct Options {
     #[serde(default)]
     pub auto_mask: u32,
+    #[serde(default = "default_scene_threshold")]
+    pub scene_threshold: f64,
     pub width: u32,
     pub height: u32,
     pub algorithm: String,
@@ -46,6 +48,10 @@ pub struct Options {
     pub scenes: Vec<SceneZone>,
     #[serde(default)]
     pub scene_source: Option<String>,
+}
+
+fn default_scene_threshold() -> f64 {
+    10.
 }
 
 pub const AUTO_VSR: u32 = 1 << 0;
@@ -109,6 +115,7 @@ pub(crate) fn args(source: &str, target: &str, o: &Options) -> Result<Vec<String
         || !(0.0..=10.0).contains(&o.denoise)
         || o.deband > 31
         || o.scenes.len() > 200
+        || !(1.0..=100.0).contains(&o.scene_threshold)
     {
         return Err("Invalid video settings.".into());
     }
