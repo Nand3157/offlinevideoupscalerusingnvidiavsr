@@ -4,6 +4,11 @@ Changes to VSR Studio are listed by release. Windows installers and portable bui
 
 ## [Unreleased]
 
+- Added an estimated export time for each queued video and the whole queue, based on earlier export speeds on this computer.
+- Added built-in content presets: Anime, Film, Old / DVD and Screen capture.
+- Added a High quality NLMeans noise reduction mode beside the fast HQDN3D filter.
+- Exports no longer stop on an existing output name; a numbered name such as clip (2).mp4 is used instead.
+- Export targets now reject sizes above 8192 pixels per side with a clear message.
 - Exports try NVIDIA hardware decoding first and fall back to software decoding automatically.
 - Scene scans are cached per file and settings, so repeat scans of long videos and VSR benchmarks skip the scan.
 - Changed default export settings for faster encoding: preset P5, lookahead 8, and temporal AQ on. Every encoder option stays adjustable in Export settings.

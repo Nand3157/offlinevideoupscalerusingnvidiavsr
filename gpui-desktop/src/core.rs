@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 type Result<T> = std::result::Result<T, String>;
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -42,6 +42,8 @@ pub struct Options {
     pub deinterlace: String,
     #[serde(default)]
     pub denoise: f64,
+    #[serde(default = "default_denoise_mode")]
+    pub denoise_mode: String,
     #[serde(default)]
     pub deband: u32,
     #[serde(default)]
@@ -52,6 +54,10 @@ pub struct Options {
 
 fn default_scene_threshold() -> f64 {
     10.
+}
+
+fn default_denoise_mode() -> String {
+    "fast".into()
 }
 
 pub const AUTO_VSR: u32 = 1 << 0;
@@ -99,12 +105,12 @@ pub(crate) fn args_decode(
     o: &Options,
     hardware_decode: bool,
 ) -> Result<Vec<String>> {
-    if !(2..=16384).contains(&o.width)
-        || !(2..=16384).contains(&o.height)
+    if !(2..=8192).contains(&o.width)
+        || !(2..=8192).contains(&o.height)
         || o.width % 2 != 0
         || o.height % 2 != 0
     {
-        return Err("Dimensions must be even and between 2 and 16384.".into());
+        return Err("Dimensions must be even and between 2 and 8192.".into());
     }
     if !["ngx-vsr", "lanczos", "npp_linear"].contains(&o.algorithm.as_str())
         || !["hevc", "av1"].contains(&o.codec.as_str())
@@ -123,6 +129,7 @@ pub(crate) fn args_decode(
         || !["", "off", "auto", "tff", "bff"].contains(&o.deinterlace.as_str())
         || !(0.0..=10.0).contains(&o.denoise)
         || o.deband > 31
+        || !["fast", "high"].contains(&o.denoise_mode.as_str())
         || o.scenes.len() > 200
         || !(1.0..=100.0).contains(&o.scene_threshold)
     {
@@ -189,16 +196,23 @@ pub(crate) fn args_decode(
         ]);
     }
     if o.denoise > 0.0 {
-        a.extend([
-            "--vpp-hqdn3d".into(),
-            format!(
-                "luma_spatial={},chroma_spatial={},luma_temporal={},chroma_temporal={}",
-                o.denoise,
-                o.denoise * 0.75,
-                o.denoise * 1.5,
-                o.denoise * 1.125
-            ),
-        ]);
+        if o.denoise_mode == "high" {
+            a.extend([
+                "--vpp-nlmeans".into(),
+                format!("sigma={:.1}", (o.denoise * 2.0).clamp(0.5, 20.0)),
+            ]);
+        } else {
+            a.extend([
+                "--vpp-hqdn3d".into(),
+                format!(
+                    "luma_spatial={},chroma_spatial={},luma_temporal={},chroma_temporal={}",
+                    o.denoise,
+                    o.denoise * 0.75,
+                    o.denoise * 1.5,
+                    o.denoise * 1.125
+                ),
+            ]);
+        }
     }
     if o.deband > 0 {
         a.extend(["--vpp-deband".into(), format!("thre={}", o.deband)]);
@@ -378,6 +392,79 @@ mod tests {
         assert!(a.windows(2).any(|p| p == ["--seekto", "30"]));
         assert!(!a.iter().any(|p| p == "--dynamic-rc"));
     }
+}
+
+pub const CONTENT_PRESETS: [(&str, &str, &str); 4] = [
+    ("anime", "Anime", "Crisp lines: light deband, no denoise, lower CQ."),
+    ("film", "Film", "Light noise reduction and deband for live action."),
+    ("old", "Old / DVD", "Stronger denoise and deband with automatic deinterlace."),
+    ("screen", "Screen capture", "Clean text: no filters and faster encoding."),
+];
+
+/// Fill options for a built-in content preset. Returns the preset label.
+pub fn apply_content_preset(o: &mut Options, key: &str) -> &'static str {
+    let mut label = "";
+    o.auto_mask = 0;
+    o.rate_mode = "quality".into();
+    o.aq = true;
+    o.temporal_aq = true;
+    o.algorithm = "ngx-vsr".into();
+    match key {
+        "anime" => {
+            label = "Anime";
+            o.denoise = 0.0;
+            o.deband = 12;
+            o.deinterlace = "off".into();
+            o.cq = 16.0;
+            o.preset = "P5".into();
+            o.lookahead = 8;
+        }
+        "film" => {
+            label = "Film";
+            o.denoise = 0.5;
+            o.deband = 3;
+            o.cq = 18.0;
+            o.preset = "P5".into();
+            o.lookahead = 8;
+        }
+        "old" => {
+            label = "Old / DVD";
+            o.denoise = 1.5;
+            o.deband = 16;
+            o.deinterlace = "auto".into();
+            o.cq = 20.0;
+            o.preset = "P5".into();
+            o.lookahead = 8;
+        }
+        "screen" => {
+            label = "Screen capture";
+            o.denoise = 0.0;
+            o.deband = 0;
+            o.deinterlace = "off".into();
+            o.cq = 18.0;
+            o.preset = "P4".into();
+            o.lookahead = 4;
+        }
+        _ => {}
+    }
+    label
+}
+
+/// Pick a free output path: name.ext, name (2).ext, name (3).ext and so on.
+pub fn free_target(target: &Path) -> PathBuf {
+    if !target.exists() {
+        return target.to_path_buf();
+    }
+    let stem = target.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let ext = target
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let parent = target.parent().unwrap_or(Path::new(""));
+    (2..10000)
+        .map(|n| parent.join(format!("{stem} ({n}){ext}")))
+        .find(|p| !p.exists())
+        .unwrap_or_else(|| target.to_path_buf())
 }
 
 pub(crate) fn validate_target(target: &Path) -> Result<()> {

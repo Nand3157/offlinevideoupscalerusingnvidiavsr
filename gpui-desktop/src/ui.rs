@@ -65,6 +65,7 @@ enum Action {
     SavePreset,
     ImportPreset,
     ApplyPreset(usize),
+    ContentPreset(&'static str),
     DeletePreset(usize),
     ExportPreset(usize),
     History,
@@ -843,6 +844,9 @@ impl Studio {
                 o.deinterlace = list[(i + delta).rem_euclid(4) as usize].into();
             }
             "denoise" => o.denoise = (o.denoise + delta as f64 * 0.5).clamp(0., 10.),
+            "denoise_mode" => {
+                o.denoise_mode = if o.denoise_mode == "high" { "fast" } else { "high" }.into()
+            }
             "deband" => o.deband = (o.deband as i32 + delta).clamp(0, 31) as u32,
             "scene_threshold" => {
                 o.scene_threshold = (o.scene_threshold + delta as f64).clamp(1., 100.)
@@ -1109,6 +1113,12 @@ impl Studio {
                 self.page = 1;
                 self.status = "Preset applied.".into();
             }
+            Action::ContentPreset(key) => {
+                let label = core::apply_content_preset(&mut self.options, key);
+                if !label.is_empty() {
+                    self.status = format!("{label} preset applied.");
+                }
+            }
             Action::DeletePreset(i) => {
                 self.presets.remove(i);
                 let _ = services::write_json("gpui-presets.json", &self.presets);
@@ -1342,6 +1352,30 @@ impl Studio {
                         cx,
                     )),
             );
+        let pending: Vec<f64> = self
+            .jobs
+            .iter()
+            .filter(|j| j.result.is_none())
+            .filter_map(|j| services::estimate_seconds(&self.options, &j.info))
+            .collect();
+        let pending_count = self.jobs.iter().filter(|j| j.result.is_none()).count();
+        if !pending.is_empty() {
+            let total: f64 = pending.iter().sum();
+            let partial = if pending.len() < pending_count {
+                " (some videos have no estimate yet)"
+            } else {
+                ""
+            };
+            body = body.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(self.muted()))
+                    .child(format!(
+                        "Estimated export time for queued videos: {}{partial}",
+                        services::format_duration(total)
+                    )),
+            );
+        }
         if self.jobs.is_empty() {
             body = body.child(
                 div()
@@ -1354,6 +1388,12 @@ impl Studio {
         }
         for (i, j) in self.jobs.iter().enumerate() {
             let selected = self.selected == Some(i);
+            let estimate = if j.result.is_none() {
+                services::estimate_seconds(&self.options, &j.info)
+                    .map(|s| format!("Estimated time  ·  {}", services::format_duration(s)))
+            } else {
+                None
+            };
             body = body.child(
                 div()
                     .flex()
@@ -1402,7 +1442,13 @@ impl Studio {
                                     .text_xs()
                                     .text_color(rgb(self.muted()))
                                     .child(format!("Output  ·  {}", j.target)),
-                            ),
+                            )
+                            .children(estimate.map(|text| {
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(COLORS[self.theme].2))
+                                    .child(text)
+                            })),
                     )
                     .child(
                         div()
@@ -1665,6 +1711,12 @@ impl Studio {
                 "Duration of preview clips.",
                 cx,
             ))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(self.muted()))
+                    .child("Existing files are never overwritten. If the output name is taken, a numbered name such as clip (2).mp4 is used instead."),
+            )
     }
     fn quality_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let o = &self.options;
@@ -1696,6 +1748,18 @@ impl Studio {
                 "Noise reduction",
                 format!("{:.1}", o.denoise),
                 "HQDN3D spatial and temporal filtering.",
+                cx,
+            ))
+            .child(self.field_row(
+                "denoise_mode",
+                "Noise reduction quality",
+                if o.denoise_mode == "high" {
+                    "High (NLMeans)"
+                } else {
+                    "Fast (HQDN3D)"
+                }
+                .to_string(),
+                "Fast uses HQDN3D. High uses NLMeans for cleaner detail but is slower. Used only when noise reduction is above 0.",
                 cx,
             ))
             .child(self.field_row(
@@ -2075,6 +2139,34 @@ impl Studio {
                         true,
                         cx,
                     )),
+            );
+        let hints = core::CONTENT_PRESETS
+            .iter()
+            .map(|(_, label, hint)| format!("{label}: {hint}"))
+            .collect::<Vec<_>>()
+            .join("  ");
+        body = body
+            .child(self.heading(
+                "Content presets",
+                "Starting points for common kinds of footage.",
+            ))
+            .child(div().flex().flex_wrap().gap_2().children(
+                core::CONTENT_PRESETS.iter().map(|(key, label, _)| {
+                    self.button(
+                        format!("content-{key}"),
+                        *label,
+                        Action::ContentPreset(key),
+                        false,
+                        true,
+                        cx,
+                    )
+                }),
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(self.muted()))
+                    .child(hints),
             );
         for (i, p) in self.presets.iter().enumerate() {
             body = body.child(

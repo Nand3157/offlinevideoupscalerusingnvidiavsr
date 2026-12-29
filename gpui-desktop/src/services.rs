@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     env, fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -79,6 +80,41 @@ pub fn load_tools() -> Tools {
     }
     t
 }
+fn encode_key(o: &Options) -> String {
+    format!(
+        "{}x{}|{}|{}|v{}|{}",
+        o.width, o.height, o.codec, o.preset, o.quality, o.algorithm
+    )
+}
+
+/// Estimated export time in seconds from earlier exports with the same settings.
+pub fn estimate_seconds(options: &Options, info: &SourceInfo) -> Option<f64> {
+    let fps = if info.fps > 0. { info.fps } else { 24. };
+    let frames = if info.frames > 0 {
+        info.frames as f64
+    } else if info.duration > 0. {
+        info.duration * fps
+    } else {
+        return None;
+    };
+    let resolved = resolve_options(options.clone(), info);
+    let speeds: HashMap<String, f64> = read_json("gpui-speed.json").unwrap_or_default();
+    let speed = *speeds.get(&encode_key(&resolved))?;
+    (speed > 0.).then(|| frames / speed)
+}
+
+/// Short text for a duration in seconds, such as "12 min" or "1 h 5 min".
+pub fn format_duration(seconds: f64) -> String {
+    let s = seconds.max(0.).ceil() as u64;
+    if s < 60 {
+        format!("{s} s")
+    } else if s < 3600 {
+        format!("{} min", (s + 30) / 60)
+    } else {
+        format!("{} h {} min", s / 3600, (s % 3600) / 60)
+    }
+}
+
 pub fn default_options() -> Options {
     Options {
         auto_mask: 0,
@@ -111,6 +147,7 @@ pub fn default_options() -> Options {
         chapters: false,
         deinterlace: "off".into(),
         denoise: 0.0,
+        denoise_mode: "fast".into(),
         deband: 0,
         scenes: vec![],
         scene_source: None,
@@ -349,9 +386,10 @@ pub fn encode(
             p.extension().unwrap_or_default().to_string_lossy()
         ))
     } else {
-        PathBuf::from(&job.target)
+        core::free_target(Path::new(&job.target))
     };
     core::validate_target(&target)?;
+    let renamed = !preview && target != Path::new(&job.target);
     if job.info.width == 0 {
         if let Ok((_, info)) = metadata(&job.source) {
             job.info = info;
@@ -361,6 +399,13 @@ pub fn encode(
     options.preview = preview;
     if options.scene_source.as_deref() != Some(job.source.as_str()) {
         options.scenes.clear();
+    }
+    if renamed {
+        let _ = tx.send(Event::Log(format!(
+            "Output already exists. Saving as {}.
+",
+            target.display()
+        )));
     }
     if options.auto_mask & core::AUTO_SCENES != 0 && !preview {
         if tools.ffmpeg.is_empty() {
@@ -404,6 +449,7 @@ pub fn encode(
     ));
     let time_dir = tempfile::tempdir().map_err(err)?;
     let timecode = time_dir.path().join("frames.txt");
+    let encode_started = std::time::Instant::now();
     let total_frames = expected_frames(&job.info, &options);
     let mut counter = TimecodeCounter::default();
     let mut finished = false;
@@ -485,11 +531,40 @@ pub fn encode(
         let _ = fs::remove_file(&temp);
         return Err(e);
     }
+    if !preview {
+        let elapsed = encode_started.elapsed().as_secs_f64();
+        if elapsed > 0.5 && counter.frames > 0 {
+            let fps = counter.frames as f64 / elapsed;
+            let mut speeds: HashMap<String, f64> = read_json("gpui-speed.json").unwrap_or_default();
+            let key = encode_key(&options);
+            let blended = match speeds.get(&key) {
+                Some(old) if *old > 0. => (old * 2. + fps) / 3.,
+                _ => fps,
+            };
+            speeds.insert(key, blended);
+            if speeds.len() > 200 {
+                let mut pairs: Vec<(String, f64)> = speeds.into_iter().collect();
+                pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+                pairs.truncate(200);
+                speeds = pairs.into_iter().collect();
+            }
+            let _ = write_json("gpui-speed.json", &speeds);
+        }
+    }
     let _ = tx.send(Event::EncodeProgress(EncodeProgress {
         percent: Some(100.), frames: total_frames.unwrap_or(counter.frames), fps: 0., eta: Some(0.),
         phase: "Finalizing",
     }));
-    job.status = if preview { "Preview ready" } else { "Done" }.into();
+    job.status = if preview {
+        "Preview ready".into()
+    } else if renamed {
+        format!(
+            "Done: {}",
+            target.file_name().unwrap_or_default().to_string_lossy()
+        )
+    } else {
+        "Done".into()
+    };
     job.result = Some(target.to_string_lossy().into_owned());
     job.preview_start = if preview { options.start } else { 0.0 };
     Ok(job)
@@ -1328,7 +1403,8 @@ pub fn merge(
     if jobs.len() < 2 {
         return Err("Select at least two completed exports.".into());
     }
-    let target = Path::new(target);
+    let target = core::free_target(Path::new(target));
+    let target = target.as_path();
     core::validate_target(target)?;
     let files: Vec<String> = jobs
         .iter()
