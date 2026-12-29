@@ -1,10 +1,10 @@
 # VSR Studio GPUI
 
-Native Windows desktop edition written in Rust with GPUI. The application renders its interface directly with GPUI and runs NVEncC, FFmpeg and ffprobe locally.
+Native Windows desktop edition written in Rust with GPUI. The application renders its interface directly with GPUI and runs NVEncC and FFmpeg locally. File details, durations, frame rates and frame counts are read by a built-in Rust media reader.
 
 ## Install
 
-Download the GPUI setup or portable ZIP from [GitHub Releases](https://github.com/Nand3157/offlinevideoupscalerusingnvidiavsr/releases). Setup installs for the current user under Local AppData and offers optional NVEncC and FFmpeg/ffprobe downloads. An internet connection is needed for these downloads. The portable edition can download or locate the same tools from **Tools**.
+Download the GPUI setup or portable ZIP from [GitHub Releases](https://github.com/Nand3157/offlinevideoupscalerusingnvidiavsr/releases). Setup installs for the current user under Local AppData and offers optional NVEncC and FFmpeg downloads. An internet connection is needed for these downloads. The portable edition can download or locate the same tools from **Tools**.
 
 The installer opens a separate tool setup window with status, progress and **Cancel download**. Cancelling stops the optional download and leaves the app installed. Retry later from **Tools**.
 
@@ -18,11 +18,11 @@ Use a supported NVIDIA RTX GPU and current NVIDIA driver for NGX VSR. In **Tools
 4. Use **Compare** for synchronized frame extraction, stepping, zoom and fullscreen. Playback samples frames at approximately five updates per second and depends on extraction speed.
 5. Use **Combine** to join completed outputs in queue order. Stream copy requires compatible streams. Normalization re-encodes SDR video.
 
-In **Export settings**, click the width or height field to type a value and press Enter. With aspect fitting enabled, the other dimension follows the selected video's display ratio. Resolution presets fit within their bounds for each source. This requires ffprobe metadata.
+In **Export settings**, click the width or height field to type a value and press Enter. With aspect fitting enabled, the other dimension follows the selected video's display ratio. Resolution presets fit within their bounds for each source. This uses the built-in media reader.
 
-Use **Auto** beside supported quality controls or **Auto all video quality** for source-based settings. Automatic denoising and debanding use conservative bitrate heuristics. Automatic scene quality scans each full export and requires FFmpeg and ffprobe.
+Use **Auto** beside supported quality controls or **Auto all video quality** for source-based settings. Automatic denoising and debanding use conservative bitrate heuristics. Automatic scene quality scans each full export and requires FFmpeg.
 
-The scene detection threshold controls sensitivity. Higher values detect fewer cuts. When a scan finds more than 200 scenes, closely spaced cuts are grouped into up to 200 editable quality zones.
+The scene detection threshold controls sensitivity. Higher values detect fewer cuts. When a scan finds more than 200 scenes, closely spaced cuts are grouped into up to 200 editable quality zones. Scans decode and resize on the NVIDIA GPU when the FFmpeg build supports it, fall back to software decoding otherwise, and show progress with an estimated time left for long videos.
 
 **Video quality** includes scene detection, per-scene quality, deinterlacing, denoising, debanding and SSIM/PSNR against a scaled reference. **Performance** shows GPU telemetry, benchmarks and export history. **Presets** stores and imports settings. All processing stays on the computer. Tool downloads contact the named distributors.
 
@@ -43,7 +43,7 @@ GPUI 0.3.0 and its macros are vendored with small stable-Rust compatibility chan
 
 - **NVEncC missing** — download it in Tools or browse to `NVEncC64.exe`. Keep the release's DLLs next to the executable.
 - **NGX initialization fails** — check the RTX GPU and driver, confirm the NVEncC build includes NGX VSR support, and try the Lanczos fallback.
-- **FFmpeg unavailable** — configure both `ffmpeg.exe` and `ffprobe.exe`. Frame comparison, scene analysis and combining require them.
+- **FFmpeg unavailable** — configure `ffmpeg.exe`. Frame comparison, scene analysis, quality metrics and combining require it.
 - **Output already exists** — select a new filename. Check write access to the output folder and available disk space.
 - **Download fails** — check internet access and retry from Tools. Installer download errors are recorded in `%LOCALAPPDATA%\VSR Studio\tool-install-error.txt`.
 - **Unexpected crash** — check `%LOCALAPPDATA%\VSR Studio\gpui-crash.log` for a Rust panic report, if one was recorded.

@@ -1,10 +1,11 @@
 use crate::core::{self, Options};
+use crate::media;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -48,7 +49,6 @@ pub fn write_json<T: Serialize>(name: &str, value: &T) -> Result<()> {
 pub struct Tools {
     pub nvencc: String,
     pub ffmpeg: String,
-    pub ffprobe: String,
 }
 fn find(name: &str) -> String {
     let mut dirs = vec![root().join("tools")];
@@ -72,7 +72,6 @@ pub fn load_tools() -> Tools {
     for (p, n) in [
         (&mut t.nvencc, "NVEncC64.exe"),
         (&mut t.ffmpeg, "ffmpeg.exe"),
-        (&mut t.ffprobe, "ffprobe.exe"),
     ] {
         if !Path::new(p).is_file() {
             *p = find(n);
@@ -162,6 +161,8 @@ pub struct History {
     pub status: String,
 }
 pub enum Event {
+    QueueStep(QueueStep),
+    EncodeProgress(EncodeProgress),
     Picked(Picker, Vec<PathBuf>),
     PickError,
     Scanned(Vec<String>),
@@ -193,12 +194,73 @@ pub enum Picker {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SourceInfo {
     pub width: u32,
     pub height: u32,
     pub interlaced: bool,
     pub bitrate: u64,
     pub fps: f64,
+    pub duration: f64,
+    pub frames: u64,
+}
+
+#[derive(Clone)]
+pub struct QueueStep {
+    pub index: usize,
+    pub total: usize,
+    pub base: f64,
+    pub weight: f64,
+}
+
+#[derive(Clone)]
+pub struct EncodeProgress {
+    pub percent: Option<f64>,
+    pub frames: u64,
+    pub fps: f64,
+    pub eta: Option<f64>,
+    pub phase: &'static str,
+}
+
+#[derive(Default)]
+struct TimecodeCounter {
+    offset: u64,
+    frames: u64,
+    line_start: Option<u8>,
+}
+
+impl TimecodeCounter {
+    fn update(&mut self, path: &Path) {
+        let Ok(mut file) = fs::File::open(path) else { return };
+        if file.seek(SeekFrom::Start(self.offset)).is_err() { return; }
+        let mut bytes = Vec::new();
+        if file.read_to_end(&mut bytes).is_err() { return; }
+        self.offset += bytes.len() as u64;
+        for byte in bytes {
+            if byte == b'\n' {
+                if self.line_start.is_some_and(|c| c.is_ascii_digit() || c == b'-') {
+                    self.frames += 1;
+                }
+                self.line_start = None;
+            } else if self.line_start.is_none() && !byte.is_ascii_whitespace() {
+                self.line_start = Some(byte);
+            }
+        }
+    }
+}
+
+fn expected_frames(info: &SourceInfo, options: &Options) -> Option<u64> {
+    if options.preview && info.fps > 0. {
+        let seconds = if info.duration > 0. {
+            options.length.min((info.duration - options.start).max(0.))
+        } else { options.length };
+        return Some((seconds * info.fps).round().max(1.) as u64);
+    }
+    if info.frames > 0 { return Some(info.frames); }
+    if info.duration > 0. && info.fps > 0. {
+        return Some((info.duration * info.fps).round().max(1.) as u64);
+    }
+    None
 }
 pub fn scan_folder(folder: &Path) -> Vec<String> {
     WalkDir::new(folder)
@@ -218,92 +280,36 @@ pub fn scan_folder(folder: &Path) -> Vec<String> {
         .map(|e| e.path().to_string_lossy().into_owned())
         .collect()
 }
-pub fn probe(exe: &str, file: &str) -> Result<Value> {
-    let p = quiet(&mut Command::new(exe))
-        .args([
-            "-v",
-            "error",
-            "-show_streams",
-            "-show_format",
-            "-show_data_hash",
-            "sha256",
-            "-of",
-            "json",
-            file,
-        ])
-        .output()
-        .map_err(err)?;
-    if !p.status.success() {
-        return Err(String::from_utf8_lossy(&p.stderr).into_owned());
-    }
-    serde_json::from_slice(&p.stdout).map_err(err)
-}
-pub fn metadata(exe: &str, file: &str) -> Result<(String, SourceInfo)> {
-    let v = probe(exe, file)?;
-    let streams = v["streams"].as_array().ok_or("No streams.")?;
-    let video = streams
-        .iter()
-        .find(|s| s["codec_type"] == "video")
-        .ok_or("No video stream.")?;
-    let audio = streams
-        .iter()
-        .filter(|s| s["codec_type"] == "audio")
-        .count();
-    let rate = video["avg_frame_rate"].as_str().unwrap_or("?");
-    let fps = rate
-        .split_once('/')
-        .and_then(|(a, b)| {
-            let (a, b) = (a.parse::<f64>().ok()?, b.parse::<f64>().ok()?);
-            (b > 0.).then_some(a / b)
-        })
-        .map(|n| format!("{n:.2}"))
-        .unwrap_or_else(|| rate.into());
-    let duration = v["format"]["duration"]
-        .as_str()
-        .and_then(|s| s.parse::<f64>().ok())
-        .map(|n| format!("{:.1}s", n))
-        .unwrap_or_else(|| "?".into());
-    let color = ["color_primaries", "color_transfer", "color_space"]
-        .into_iter()
-        .map(|k| video[k].as_str().unwrap_or("?"))
-        .collect::<Vec<_>>()
-        .join("/");
-    let coded_width = video["width"].as_u64().unwrap_or(0) as u32;
-    let sar = video["sample_aspect_ratio"]
-        .as_str()
-        .and_then(|s| s.split_once(':'))
-        .and_then(|(a, b)| Some(a.parse::<f64>().ok()? / b.parse::<f64>().ok()?))
-        .filter(|n| n.is_finite() && *n > 0. && *n <= 10.)
-        .unwrap_or(1.);
-    let info = SourceInfo {
-        width: (coded_width as f64 * sar).round() as u32,
-        height: video["height"].as_u64().unwrap_or(0) as u32,
-        interlaced: matches!(
-            video["field_order"].as_str(),
-            Some("tt" | "bb" | "tb" | "bt")
-        ),
-        bitrate: video["bit_rate"]
-            .as_str()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0),
-        fps: rate
-            .split_once('/')
-            .and_then(|(a, b)| Some(a.parse::<f64>().ok()? / b.parse::<f64>().ok()?))
-            .filter(|n| n.is_finite() && *n > 0.)
-            .unwrap_or(24.),
+pub fn metadata(file: &str) -> Result<(String, SourceInfo)> {
+    let info = media::probe_path(Path::new(file))?;
+    let v = info.video()?;
+    let audio = info.audio.len();
+    let fps = if v.fps > 0. { v.fps } else { 24. };
+    let duration = if info.duration.is_finite() && info.duration > 0. {
+        info.duration
+    } else {
+        0.
+    };
+    let color = format!(
+        "{}/{}/{}",
+        v.color_primaries, v.color_transfer, v.color_space
+    );
+    let sar_den = if v.sar.1 > 0 { v.sar.1 } else { 1 };
+    let info_out = SourceInfo {
+        width: (v.width as f64 * v.sar.0 as f64 / sar_den as f64).round() as u32,
+        height: v.height,
+        interlaced: matches!(v.field_order.as_str(), "tt" | "bb" | "tb" | "bt"),
+        bitrate: v.bitrate,
+        fps,
+        duration,
+        frames: v.frames,
     };
     Ok((
         format!(
-            "{} × {}  ·  {}  ·  {} fps  ·  {}  ·  {} audio  ·  {}",
-            video["width"],
-            video["height"],
-            video["codec_name"].as_str().unwrap_or("?"),
-            fps,
-            duration,
-            audio,
-            color
+            "{} × {}  ·  {}  ·  {:.2} fps  ·  {:.1}s  ·  {} audio  ·  {}",
+            v.width, v.height, v.codec, fps, duration, audio, color
         ),
-        info,
+        info_out,
     ))
 }
 fn read_log<R: Read + Send + 'static>(mut stream: R, tx: Sender<Event>) {
@@ -314,21 +320,6 @@ fn read_log<R: Read + Send + 'static>(mut stream: R, tx: Sender<Event>) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    for (i, c) in text.char_indices() {
-                        if c == '%' {
-                            let digits: String = text[..i]
-                                .chars()
-                                .rev()
-                                .take_while(|x| x.is_ascii_digit() || *x == '.')
-                                .collect::<String>()
-                                .chars()
-                                .rev()
-                                .collect();
-                            if let Ok(n) = digits.parse::<f64>() {
-                                let _ = tx.send(Event::Progress(n.clamp(0., 100.)));
-                            }
-                        }
-                    }
                     let _ = tx.send(Event::Log(text));
                 }
             }
@@ -361,8 +352,8 @@ pub fn encode(
         PathBuf::from(&job.target)
     };
     core::validate_target(&target)?;
-    if job.info.width == 0 && !tools.ffprobe.is_empty() {
-        if let Ok((_, info)) = metadata(&tools.ffprobe, &job.source) {
+    if job.info.width == 0 {
+        if let Ok((_, info)) = metadata(&job.source) {
             job.info = info;
         }
     }
@@ -372,17 +363,22 @@ pub fn encode(
         options.scenes.clear();
     }
     if options.auto_mask & core::AUTO_SCENES != 0 && !preview {
-        if tools.ffmpeg.is_empty() || tools.ffprobe.is_empty() {
-            return Err("Automatic scene quality requires FFmpeg and ffprobe.".into());
+        if tools.ffmpeg.is_empty() {
+            return Err("Automatic scene quality requires FFmpeg.".into());
         }
         let _ = tx.send(Event::Log(
             "Analyzing scenes for automatic quality…\n".into(),
         ));
+        let _ = tx.send(Event::EncodeProgress(EncodeProgress {
+            percent: None, frames: 0, fps: 0., eta: None, phase: "Analyzing scenes",
+        }));
         let scan = scenes(
             tools,
             &job.source,
             options.scene_threshold,
             options.cq,
+            "Analyzing scenes",
+            tx,
             cancel,
         )?;
         if scan.detected > scan.zones.len() {
@@ -406,7 +402,11 @@ pub fn encode(
         uuid::Uuid::new_v4(),
         target.extension().unwrap().to_string_lossy()
     ));
-    let args = core::args(&job.source, &temp.to_string_lossy(), &options)?;
+    let time_dir = tempfile::tempdir().map_err(err)?;
+    let timecode = time_dir.path().join("frames.txt");
+    let mut args = core::args(&job.source, &temp.to_string_lossy(), &options)?;
+    args.extend(["--timecode".into(), timecode.to_string_lossy().into_owned()]);
+    let total_frames = expected_frames(&job.info, &options);
     let command = std::iter::once(tools.nvencc.clone())
         .chain(args.clone())
         .map(|s| core::quote(&s))
@@ -425,6 +425,12 @@ pub fn encode(
     if let Some(s) = child.stderr.take() {
         read_log(s, tx.clone());
     }
+    let started = std::time::Instant::now();
+    let mut last_update = started;
+    let mut counter = TimecodeCounter::default();
+    let _ = tx.send(Event::EncodeProgress(EncodeProgress {
+        percent: None, frames: 0, fps: 0., eta: None, phase: "Starting encoder",
+    }));
     let status = loop {
         if cancel.load(Ordering::SeqCst) {
             let _ = child.kill();
@@ -434,6 +440,20 @@ pub fn encode(
         }
         if let Some(s) = child.try_wait().map_err(err)? {
             break s;
+        }
+        if last_update.elapsed() >= Duration::from_millis(500) {
+            counter.update(&timecode);
+            let elapsed = started.elapsed().as_secs_f64().max(0.001);
+            let fps = counter.frames as f64 / elapsed;
+            let percent = total_frames.filter(|_| counter.frames > 0)
+                .map(|n| (counter.frames as f64 * 100. / n as f64).min(99.));
+            let eta = total_frames.filter(|_| fps > 0.)
+                .map(|n| n.saturating_sub(counter.frames) as f64 / fps);
+            let _ = tx.send(Event::EncodeProgress(EncodeProgress {
+                percent, frames: counter.frames, fps, eta,
+                phase: if counter.frames == 0 { "Starting encoder" } else { "Encoding" },
+            }));
+            last_update = std::time::Instant::now();
         }
         thread::sleep(Duration::from_millis(100));
     };
@@ -445,6 +465,10 @@ pub fn encode(
         let _ = fs::remove_file(&temp);
         return Err(e);
     }
+    let _ = tx.send(Event::EncodeProgress(EncodeProgress {
+        percent: Some(100.), frames: total_frames.unwrap_or(counter.frames), fps: 0., eta: Some(0.),
+        phase: "Finalizing",
+    }));
     job.status = if preview { "Preview ready" } else { "Done" }.into();
     job.result = Some(target.to_string_lossy().into_owned());
     job.preview_start = if preview { options.start } else { 0.0 };
@@ -489,11 +513,13 @@ pub fn queue(
     tx: Sender<Event>,
 ) {
     thread::spawn(move || {
-        for mut job in jobs {
+        let steps = queue_steps(&jobs, preview, &options);
+        for (mut job, step) in jobs.into_iter().zip(steps) {
             if cancel.load(Ordering::SeqCst) {
                 let _ = tx.send(Event::Finished(Err("Export cancelled.".into())));
                 return;
             }
+            let _ = tx.send(Event::QueueStep(step));
             job.status = if preview { "Previewing" } else { "Encoding" }.into();
             let _ = tx.send(Event::Job(job.clone()));
             match encode(job, &tools, options.clone(), preview, &cancel, &tx) {
@@ -525,6 +551,26 @@ pub fn queue(
         }
         let _ = tx.send(Event::Finished(Ok("Queue finished.".into())));
     });
+}
+
+fn queue_steps(jobs: &[Job], preview: bool, options: &Options) -> Vec<QueueStep> {
+    let durations: Vec<f64> = jobs.iter().map(|j| {
+        if preview && j.info.duration > 0. {
+            options.length.min((j.info.duration - options.start).max(0.))
+        } else {
+            j.info.duration
+        }
+    }).collect();
+    let known = durations.iter().all(|d| d.is_finite() && *d > 0.);
+    let weights = if known { durations } else { vec![1.; jobs.len()] };
+    let total_weight: f64 = weights.iter().sum();
+    let mut base = 0.;
+    weights.iter().enumerate().map(|(i, w)| {
+        let weight = 100. * w / total_weight;
+        let step = QueueStep { index: i + 1, total: jobs.len(), base, weight };
+        base += weight;
+        step
+    }).collect()
 }
 
 fn output(exe: &str, args: &[&str]) -> Result<std::process::Output> {
@@ -777,14 +823,7 @@ pub fn install_tools(
         if kind == "NVEncC" {
             tools.nvencc = exe.to_string_lossy().into_owned();
         } else {
-            if !exe.with_file_name("ffprobe.exe").is_file() {
-                return Err("ffprobe is missing.".into());
-            }
             tools.ffmpeg = exe.to_string_lossy().into_owned();
-            tools.ffprobe = exe
-                .with_file_name("ffprobe.exe")
-                .to_string_lossy()
-                .into_owned();
         }
         write_json("tools.json", &tools)?;
         let _ = tx.send(Event::Tools(tools.clone()));
@@ -840,63 +879,174 @@ pub struct SceneScan {
     pub detected: usize,
 }
 
-pub fn scenes(
-    tools: &Tools,
+enum ScanOutcome {
+    Done(String),
+    Failed(String),
+    Cancelled,
+}
+
+/// Run one FFmpeg scene scan pass and report progress from `-progress pipe:1`.
+#[allow(clippy::too_many_arguments)]
+fn run_scan_attempt(
+    ffmpeg: &str,
     source: &str,
-    threshold: f64,
-    quality: f64,
+    hw_args: &[&str],
+    filter: &str,
+    dir: &Path,
+    duration: f64,
+    phase: &'static str,
+    tx: &Sender<Event>,
     cancel: &AtomicBool,
-) -> Result<SceneScan> {
-    if !(1.0..=100.0).contains(&threshold) {
-        return Err("Scene sensitivity must be between 1 and 100.".into());
-    }
-    let p = probe(&tools.ffprobe, source)?;
-    let duration = p["format"]["duration"]
-        .as_str()
-        .and_then(|s| s.parse::<f64>().ok())
-        .ok_or("Missing duration.")?;
-    let dir = tempfile::tempdir().map_err(err)?;
-    let log = dir.path().join("cuts.log");
-    let errors = dir.path().join("errors.log");
-    let filter = format!(
-        "scale=320:-2,scdet=threshold={threshold},metadata=mode=print:key=lavfi.scd.time:file=-"
-    );
-    let mut child = quiet(&mut Command::new(&tools.ffmpeg))
+) -> ScanOutcome {
+    let cuts = dir.join("cuts.log");
+    let errors = dir.join("errors.log");
+    let _ = fs::remove_file(&cuts);
+    let err_file = match fs::File::create(&errors) {
+        Ok(f) => f,
+        Err(e) => return ScanOutcome::Failed(e.to_string()),
+    };
+    let mut cmd = Command::new(ffmpeg);
+    quiet(&mut cmd);
+    cmd.current_dir(dir)
         .args([
             "-hide_banner",
             "-nostdin",
             "-v",
             "error",
-            "-i",
-            source,
-            "-vf",
-            &filter,
-            "-an",
-            "-sn",
-            "-f",
-            "null",
-            "-",
+            "-nostats",
+            "-progress",
+            "pipe:1",
         ])
-        .stdout(Stdio::from(fs::File::create(&log).map_err(err)?))
-        .stderr(Stdio::from(fs::File::create(&errors).map_err(err)?))
-        .spawn()
-        .map_err(err)?;
+        .args(hw_args)
+        .args([
+            "-i", source, "-vf", filter, "-an", "-sn", "-dn", "-f", "null", "-",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(err_file));
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return ScanOutcome::Failed(e.to_string()),
+    };
+    if let Some(out) = child.stdout.take() {
+        let tx = tx.clone();
+        let started = std::time::Instant::now();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(out);
+            let mut line = String::new();
+            let mut last = -1f64;
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let Some(v) = line.trim().strip_prefix("out_time_us=") else {
+                    continue;
+                };
+                let Ok(us) = v.parse::<i64>() else { continue };
+                if us < 0 {
+                    continue;
+                }
+                let seconds = us as f64 / 1e6;
+                let percent = (seconds / duration * 100.).clamp(0., 99.);
+                if last >= 0. && percent - last < 0.5 {
+                    continue;
+                }
+                last = percent;
+                let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                let speed = seconds / elapsed;
+                let eta = (speed > 0.).then(|| (duration - seconds).max(0.) / speed);
+                let _ = tx.send(Event::EncodeProgress(EncodeProgress {
+                    percent: Some(percent),
+                    frames: 0,
+                    fps: 0.,
+                    eta,
+                    phase,
+                }));
+            }
+        });
+    }
     loop {
         if cancel.load(Ordering::SeqCst) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("Scan cancelled.".into());
+            return ScanOutcome::Cancelled;
         }
-        if let Some(s) = child.try_wait().map_err(err)? {
-            if !s.success() {
-                return Err(fs::read_to_string(errors).unwrap_or_default());
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return match fs::read_to_string(&cuts) {
+                        Ok(text) => ScanOutcome::Done(text),
+                        Err(e) => ScanOutcome::Failed(e.to_string()),
+                    };
+                }
+                let message = fs::read_to_string(&errors).unwrap_or_default();
+                let message = message.trim();
+                return ScanOutcome::Failed(if message.is_empty() {
+                    "FFmpeg scene scan failed.".into()
+                } else {
+                    message.into()
+                });
             }
-            break;
+            Ok(None) => thread::sleep(Duration::from_millis(100)),
+            Err(e) => return ScanOutcome::Failed(e.to_string()),
         }
-        thread::sleep(Duration::from_millis(100));
     }
-    scene_zones(&fs::read_to_string(log).map_err(err)?, duration, quality)
 }
+
+pub fn scenes(
+    tools: &Tools,
+    source: &str,
+    threshold: f64,
+    quality: f64,
+    phase: &'static str,
+    tx: &Sender<Event>,
+    cancel: &AtomicBool,
+) -> Result<SceneScan> {
+    if !(1.0..=100.0).contains(&threshold) {
+        return Err("Scene sensitivity must be between 1 and 100.".into());
+    }
+    let duration = media::probe_path(Path::new(source))?.duration;
+    if !duration.is_finite() || duration <= 0. {
+        return Err("Missing duration.".into());
+    }
+    if !Path::new(&tools.ffmpeg).is_file() {
+        return Err("Configure FFmpeg in Tools first.".into());
+    }
+    let dir = tempfile::tempdir().map_err(err)?;
+    let tail =
+        format!("scdet=threshold={threshold},metadata=mode=print:key=lavfi.scd.time:file=cuts.log");
+    // Try NVIDIA decode and resize on the GPU first, then fall back to software decode.
+    const CUDA: &[&str] = &["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"];
+    const NONE: &[&str] = &[];
+    let attempts: [(&[&str], String); 2] = [
+        (
+            CUDA,
+            format!("scale_cuda=w=320:h=-2:format=nv12,hwdownload,format=nv12,format=yuv420p,{tail}"),
+        ),
+        (NONE, format!("scale=320:-2:flags=fast_bilinear,{tail}")),
+    ];
+    let mut last_error = String::from("FFmpeg scene scan failed.");
+    for (hw_args, filter) in attempts {
+        match run_scan_attempt(
+            &tools.ffmpeg,
+            source,
+            hw_args,
+            &filter,
+            dir.path(),
+            duration,
+            phase,
+            tx,
+            cancel,
+        ) {
+            ScanOutcome::Done(log) => return scene_zones(&log, duration, quality),
+            ScanOutcome::Cancelled => return Err("Scan cancelled.".into()),
+            ScanOutcome::Failed(e) => last_error = e,
+        }
+    }
+    Err(last_error)
+}
+
 fn scene_zones(log: &str, duration: f64, quality: f64) -> Result<SceneScan> {
     if !duration.is_finite() || duration <= 0. || !quality.is_finite() {
         return Err("Invalid duration.".into());
@@ -1010,40 +1160,39 @@ pub fn gpu() -> Result<String> {
     )?;
     Ok(String::from_utf8_lossy(&p.stdout).trim().to_string())
 }
-pub fn compare_info(tools: &Tools, file: &str) -> Result<(f64, u64)> {
-    let p = probe(&tools.ffprobe, file)?;
-    let v = p["streams"]
-        .as_array()
-        .and_then(|s| s.iter().find(|v| v["codec_type"] == "video"))
-        .ok_or("No video stream.")?;
-    let rate = v["avg_frame_rate"].as_str().unwrap_or("24/1");
-    let (a, b) = rate.split_once('/').unwrap_or((rate, "1"));
-    let fps = a.parse::<f64>().unwrap_or(24.) / b.parse::<f64>().unwrap_or(1.);
-    let fps = if fps.is_finite() && fps > 0. {
-        fps
+pub fn compare_info(file: &str) -> Result<(f64, u64)> {
+    let info = media::probe_path(Path::new(file))?;
+    let v = info.video()?;
+    let fps = if v.fps.is_finite() && v.fps > 0. {
+        v.fps
     } else {
         24.
     };
-    let duration = p["format"]["duration"]
-        .as_str()
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(1.);
-    let frames = v["nb_frames"]
-        .as_str()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or((duration * fps).round() as u64)
-        .max(1);
+    let duration = if info.duration.is_finite() && info.duration > 0. {
+        info.duration
+    } else {
+        1.
+    };
+    let frames = if v.frames > 0 {
+        v.frames
+    } else {
+        (duration * fps).round().max(1.) as u64
+    }
+    .max(1);
     Ok((fps, frames))
 }
 pub fn metrics(tools: &Tools, source: &str, target: &str, start: f64) -> Result<String> {
-    let p = probe(&tools.ffprobe, target)?;
-    let v = p["streams"]
-        .as_array()
-        .and_then(|s| s.iter().find(|v| v["codec_type"] == "video"))
-        .ok_or("No video stream.")?;
-    let w = v["width"].as_u64().ok_or("Missing width.")?;
-    let h = v["height"].as_u64().ok_or("Missing height.")?;
-    let fps = v["avg_frame_rate"].as_str().ok_or("Missing frame rate.")?;
+    let info = media::probe_path(Path::new(target))?;
+    let v = info.video()?;
+    if v.width == 0 || v.height == 0 {
+        return Err("Missing width.".into());
+    }
+    let (w, h) = (v.width as u64, v.height as u64);
+    let fps = if v.rate.0 > 0 && v.rate.1 > 0 {
+        format!("{}/{}", v.rate.0, v.rate.1)
+    } else {
+        "24/1".into()
+    };
     let filter = format!(
         "[0:v]scale={w}:{h}:flags=lanczos,fps={fps},format=yuv420p10le,setsar=1,setpts=PTS-STARTPTS,split=2[a][b];[1:v]fps={fps},format=yuv420p10le,setsar=1,setpts=PTS-STARTPTS,split=2[c][d];[c][a]ssim=shortest=1[s];[d][b]psnr=shortest=1[p]"
     );
@@ -1109,18 +1258,13 @@ pub fn merge(
                 .ok_or_else(|| "Missing export.".to_string())
         })
         .collect::<Result<_>>()?;
-    let probes: Vec<_> = files
+    let probes: Vec<media::MediaInfo> = files
         .iter()
-        .map(|p| probe(&tools.ffprobe, p))
+        .map(|p| media::probe_path(Path::new(p)))
         .collect::<Result<_>>()?;
-    let videos: Vec<_> = probes
+    let videos: Vec<&media::VideoInfo> = probes
         .iter()
-        .map(|p| {
-            p["streams"]
-                .as_array()
-                .and_then(|a| a.iter().find(|v| v["codec_type"] == "video"))
-                .ok_or_else(|| "Missing video stream.".to_string())
-        })
+        .map(|p| p.video())
         .collect::<Result<_>>()?;
     let temp = target.with_file_name(format!(
         ".{}.partial.{}",
@@ -1131,31 +1275,37 @@ pub fn merge(
     let mut cmd = Command::new(&tools.ffmpeg);
     cmd.args(["-hide_banner", "-nostdin", "-v", "error", "-n"]);
     if !normalize {
-        let signature = |v: &Value| {
-            let keys = [
-                "codec_type",
-                "codec_name",
-                "profile",
-                "width",
-                "height",
-                "pix_fmt",
-                "time_base",
-                "r_frame_rate",
-                "sample_rate",
-                "channels",
-                "channel_layout",
-                "extradata_hash",
-                "color_range",
-                "color_space",
-                "color_transfer",
-                "color_primaries",
-            ];
-            v["streams"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|s| keys.iter().map(|k| s[*k].clone()).collect::<Vec<_>>())
-                .collect::<Vec<_>>()
+        let signature = |info: &media::MediaInfo| -> Vec<String> {
+            let mut out = Vec::new();
+            if let Some(v) = &info.video {
+                out.push(format!(
+                    "video|{}|{}|{}|{}|{}|{}/{}|{}|{}|{}|{}|{}",
+                    v.codec,
+                    v.profile,
+                    v.width,
+                    v.height,
+                    v.pix_fmt,
+                    v.rate.0,
+                    v.rate.1,
+                    v.color_range,
+                    v.color_space,
+                    v.color_transfer,
+                    v.color_primaries,
+                    v.extradata_hash
+                ));
+            }
+            for a in &info.audio {
+                out.push(format!(
+                    "audio|{}|{}|{}|{}|{}|{}",
+                    a.codec,
+                    a.profile,
+                    a.sample_rate,
+                    a.channels,
+                    a.channel_layout,
+                    a.extradata_hash
+                ));
+            }
+            out
         };
         if probes
             .iter()
@@ -1174,16 +1324,21 @@ pub fn merge(
             .arg(list)
             .args(["-map", "0", "-c", "copy"]);
     } else {
-        if videos.iter().any(|v| {
-            ["smpte2084", "arib-std-b67"].contains(&v["color_transfer"].as_str().unwrap_or(""))
-        }) {
+        if videos
+            .iter()
+            .any(|v| ["smpte2084", "arib-std-b67"].contains(&v.color_transfer.as_str()))
+        {
             return Err("HDR requires stream copy.".into());
         }
-        let w = videos[0]["width"].as_u64().ok_or("Missing width.")?;
-        let h = videos[0]["height"].as_u64().ok_or("Missing height.")?;
-        let fps = videos[0]["avg_frame_rate"]
-            .as_str()
-            .ok_or("Missing frame rate.")?;
+        if videos[0].width == 0 || videos[0].height == 0 {
+            return Err("Missing width.".into());
+        }
+        let (w, h) = (videos[0].width as u64, videos[0].height as u64);
+        let fps = if videos[0].rate.0 > 0 && videos[0].rate.1 > 0 {
+            format!("{}/{}", videos[0].rate.0, videos[0].rate.1)
+        } else {
+            return Err("Missing frame rate.".into());
+        };
         if w % 2 != 0 || h % 2 != 0 || w == 0 || h == 0 {
             return Err("Invalid output dimensions.".into());
         }
@@ -1192,15 +1347,12 @@ pub fn merge(
         }
         let mut filters = Vec::new();
         for (i, p) in probes.iter().enumerate() {
-            let duration = p["format"]["duration"]
-                .as_str()
-                .and_then(|s| s.parse::<f64>().ok())
-                .filter(|d| d.is_finite() && *d > 0.)
-                .ok_or("Missing duration.")?;
+            let duration = p.duration;
+            if !duration.is_finite() || duration <= 0. {
+                return Err("Missing duration.".into());
+            }
             filters.push(format!("[{i}:v:0]scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p,setpts=PTS-STARTPTS[v{i}]"));
-            let audio = p["streams"]
-                .as_array()
-                .is_some_and(|s| s.iter().any(|v| v["codec_type"] == "audio"));
+            let audio = !p.audio.is_empty();
             filters.push(if audio { format!("[{i}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS,apad,atrim=duration={duration}[a{i}]") }
                 else { format!("anullsrc=r=48000:cl=stereo,atrim=duration={duration},asetpts=PTS-STARTPTS[a{i}]") });
         }

@@ -1,6 +1,6 @@
 use crate::{
     core::{self, Options},
-    services::{self, Event, History, Job, Picker, Preset, Tools},
+    services::{self, EncodeProgress, Event, History, Job, Picker, Preset, QueueStep, Tools},
 };
 use gpui::{
     ClipboardItem, Context, ExternalPaths, FocusHandle, KeyDownEvent, SharedString, Subscription,
@@ -70,6 +70,7 @@ enum Action {
     History,
     Retry(usize),
     ClearLog,
+    Info(&'static str),
 }
 pub struct Studio {
     page: usize,
@@ -88,6 +89,10 @@ pub struct Studio {
     dimension_subscriptions: Vec<Subscription>,
     editing_dimension: Option<(&'static str, String, bool)>,
     progress: f64,
+    queue_step: Option<QueueStep>,
+    encode_progress: Option<EncodeProgress>,
+    progress_clock: Instant,
+    info_open: Option<&'static str>,
     status: String,
     log: String,
     presets: Vec<Preset>,
@@ -107,6 +112,31 @@ pub struct Studio {
     benchmark: Vec<String>,
 }
 impl Studio {
+    fn progress_details(&self) -> Option<String> {
+        let mut text = String::new();
+        if let Some(step) = &self.queue_step {
+            text = format!("File {} of {}", step.index, step.total);
+        }
+        if let Some(p) = &self.encode_progress {
+            if !text.is_empty() {
+                text.push_str("  ·  ");
+            }
+            text.push_str(p.phase);
+            if let Some(percent) = p.percent {
+                text.push_str(&format!(" {percent:.1}%"));
+            } else if p.frames > 0 {
+                text.push_str(&format!(" {} frames", p.frames));
+            }
+            if p.fps > 0. {
+                text.push_str(&format!("  ·  {:.1} fps", p.fps));
+            }
+            if let Some(eta) = p.eta.filter(|n| n.is_finite() && *n > 0.) {
+                let seconds = eta.ceil() as u64;
+                text.push_str(&format!("  ·  ETA {:02}:{:02}:{:02}", seconds / 3600, (seconds / 60) % 60, seconds % 60));
+            }
+        }
+        (!text.is_empty()).then_some(text)
+    }
     pub fn attach_dimension_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for (i, key) in ["width", "height"].into_iter().enumerate() {
             let handle = self.dimension_focus[i].clone();
@@ -321,6 +351,10 @@ impl Studio {
             dimension_subscriptions: Vec::new(),
             editing_dimension: None,
             progress: 0.,
+            queue_step: None,
+            encode_progress: None,
+            progress_clock: Instant::now(),
+            info_open: None,
             status: "Ready".into(),
             log: String::new(),
             presets: services::read_json("gpui-presets.json").unwrap_or_default(),
@@ -378,6 +412,20 @@ impl Studio {
                                 }
                             }
                             Event::Progress(n) => this.progress = n,
+                            Event::QueueStep(step) => {
+                                this.progress = this.progress.max(step.base);
+                                this.queue_step = Some(step);
+                                this.encode_progress = None;
+                            }
+                            Event::EncodeProgress(p) => {
+                                if let Some(percent) = p.percent {
+                                    let overall = if let Some(step) = &this.queue_step {
+                                        step.base + step.weight * percent / 100.
+                                    } else { percent };
+                                    this.progress = this.progress.max(overall.min(100.));
+                                }
+                                this.encode_progress = Some(p);
+                            }
                             Event::Job(job) => {
                                 if let Some(j) = this.jobs.iter_mut().find(|j| j.id == job.id) {
                                     *j = job;
@@ -411,7 +459,8 @@ impl Studio {
                             Event::Benchmark(b) => this.benchmark = b,
                             Event::Finished(r) => {
                                 this.busy = false;
-                                this.progress = if r.is_ok() { 100. } else { 0. };
+                                if r.is_ok() { this.progress = 100.; }
+                                else if this.queue_step.is_none() { this.progress = 0.; }
                                 this.status = r.unwrap_or_else(|e| {
                                     for j in &mut this.jobs {
                                         if j.status == "Encoding" || j.status == "Previewing" {
@@ -438,6 +487,10 @@ impl Studio {
                         this.last_play = Instant::now();
                         changed = true;
                     }
+                    if this.busy && this.queue_step.is_some()
+                        && this.encode_progress.as_ref().is_none_or(|p| p.percent.is_none()) {
+                        changed = true;
+                    }
                     if changed {
                         cx.notify();
                     }
@@ -458,6 +511,8 @@ impl Studio {
             return;
         }
         self.busy = true;
+        self.queue_step = None;
+        self.encode_progress = None;
         self.progress = 0.;
         self.cancel.store(false, Ordering::SeqCst);
         let tx = self.tx.clone();
@@ -521,17 +576,14 @@ impl Studio {
             probes.push((job.id.clone(), job.source.clone()));
             self.jobs.push(job);
         }
-        let exe = self.tools.ffprobe.clone();
         let tx = self.tx.clone();
-        if !exe.is_empty() {
-            thread::spawn(move || {
-                for (id, path) in probes {
-                    if let Ok((metadata, info)) = services::metadata(&exe, &path) {
-                        let _ = tx.send(Event::Metadata(id, metadata, info));
-                    }
+        thread::spawn(move || {
+            for (id, path) in probes {
+                if let Ok((metadata, info)) = services::metadata(&path) {
+                    let _ = tx.send(Event::Metadata(id, metadata, info));
                 }
-            });
-        }
+            }
+        });
         self.status = format!("{} videos in queue", self.jobs.len());
     }
     fn open_picker(&mut self, kind: Picker) {
@@ -615,8 +667,7 @@ impl Studio {
                 let path = p.to_string_lossy().into_owned();
                 match kind {
                     "nvencc" => self.tools.nvencc = path,
-                    "ffmpeg" => self.tools.ffmpeg = path,
-                    _ => self.tools.ffprobe = path,
+                    _ => self.tools.ffmpeg = path,
                 }
                 self.status = services::write_json("tools.json", &self.tools)
                     .map(|_| "Tool path saved.".into())
@@ -690,7 +741,7 @@ impl Studio {
         let frame = self.frame;
         let fps = self.fps;
         self.task(move |tx, _| {
-            let (rate, total) = services::compare_info(&tools, &target)?;
+            let (rate, total) = services::compare_info(&target)?;
             let t = frame as f64 / if fps > 0. { fps } else { rate };
             let (a, b) =
                 services::frame_pair(&tools, &job.source, &target, job.preview_start + t, t, &dir)?;
@@ -718,6 +769,9 @@ impl Studio {
         }
         self.busy = true;
         self.progress = 0.;
+        self.queue_step = None;
+        self.encode_progress = None;
+        self.progress_clock = Instant::now();
         self.cancel.store(false, Ordering::SeqCst);
         let (tools, options, cancel, tx) = (
             self.tools.clone(),
@@ -946,7 +1000,7 @@ impl Studio {
                     let threshold = self.options.scene_threshold;
                     self.status = "Detecting scenes…".into();
                     self.task(move |tx, c| {
-                        let scan = services::scenes(&tools, &j.source, threshold, q, &c)?;
+                        let scan = services::scenes(&tools, &j.source, threshold, q, "Detecting scenes", &tx, &c)?;
                         let message = if scan.detected > scan.zones.len() {
                             format!(
                                 "Detected {} scenes, grouped into {} editable quality zones.",
@@ -1035,7 +1089,7 @@ impl Studio {
                             let elapsed = start.elapsed().as_secs_f64();
                             let file = out.result.unwrap();
                             let (fps, n) =
-                                services::compare_info(&tools, &file).unwrap_or((24., 0));
+                                services::compare_info(&file).unwrap_or((24., 0));
                             results.push(format!(
                                 "VSR {q}  ·  {:.1} fps  ·  {elapsed:.1}s",
                                 n as f64 / elapsed.max(0.001)
@@ -1077,6 +1131,9 @@ impl Studio {
                 self.page = 0;
             }
             Action::ClearLog => self.log.clear(),
+            Action::Info(key) => {
+                self.info_open = if self.info_open == Some(key) { None } else { Some(key) };
+            }
             _ => (),
         }
         cx.notify();
@@ -1161,25 +1218,54 @@ impl Studio {
             .p_3()
             .rounded_lg()
             .bg(rgb(panel))
-            .child(
-                div()
+            .child({
+                let open = self.info_open == Some(key);
+                let (_, _, accent, selected) = COLORS[self.theme];
+                let icon = div()
+                    .id(format!("{key}-info"))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(18.))
+                    .h(px(18.))
+                    .rounded_full()
+                    .text_xs()
+                    .cursor_pointer()
+                    .bg(rgb(if open { accent } else { selected }))
+                    .text_color(rgb(if open {
+                        if self.theme == 3 { 0xffffff } else { 0x14212a }
+                    } else {
+                        self.muted()
+                    }))
+                    .child("i")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.act(Action::Info(key), window, cx);
+                    }));
+                let mut info = div()
                     .flex_1()
                     .flex()
                     .flex_col()
                     .gap_1()
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(rgb(self.fg()))
-                            .child(label.to_string()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(self.muted()))
-                            .child(help.to_string()),
-                    ),
-            )
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(self.fg()))
+                                    .child(label.to_string()),
+                            )
+                            .child(icon),
+                    );
+                if open {
+                    info = info.child(
+                        div().text_xs().text_color(rgb(accent)).child(help.to_string()),
+                    );
+                }
+                info
+            })
             .child(self.button(
                 format!("{key}-minus"),
                 "−",
@@ -1596,7 +1682,7 @@ impl Studio {
                 .child(self.button("auto-scenes", "Auto scene quality", Action::Auto("scenes"),
                     o.auto_mask & core::AUTO_SCENES != 0, true, cx)))
             .child(div().text_xs().text_color(rgb(self.muted())).child(
-                "Auto uses source metadata and conservative bitrate heuristics. Auto scene quality scans each full export and requires FFmpeg/ffprobe."
+                "Auto uses source metadata and conservative bitrate heuristics. Auto scene quality scans each full export and requires FFmpeg."
             ))
             .child(self.field_row(
                 "deint",
@@ -2039,7 +2125,7 @@ impl Studio {
             ))
             .child(self.button(
                 "download-tools",
-                "Download NVEncC + FFmpeg / ffprobe",
+                "Download NVEncC + FFmpeg",
                 Action::Download,
                 true,
                 !self.busy,
@@ -2048,7 +2134,6 @@ impl Studio {
         for (key, label, path) in [
             ("nvencc", "NVEncC", &self.tools.nvencc),
             ("ffmpeg", "FFmpeg", &self.tools.ffmpeg),
-            ("ffprobe", "ffprobe", &self.tools.ffprobe),
         ] {
             body = body.child(
                 div()
@@ -2217,22 +2302,48 @@ impl Render for Studio {
                                     .text_color(rgb(self.fg()))
                                     .child(self.status.clone()),
                             )
-                            .child(
-                                div()
-                                    .w(px(220.))
-                                    .h(px(5.))
-                                    .rounded_full()
-                                    .bg(rgb(selected))
+                            .child({
+                                let fraction = self.progress.clamp(0., 100.) as f32 / 100.;
+                                let mut bar = div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
                                     .child(
                                         div()
-                                            .w(px(
-                                                220. * self.progress.clamp(0., 100.) as f32 / 100.
-                                            ))
-                                            .h(px(5.))
+                                            .w(px(320.))
+                                            .h(px(6.))
                                             .rounded_full()
-                                            .bg(rgb(accent)),
-                                    ),
-                            ),
+                                            .bg(rgb(selected))
+                                            .child(
+                                                div()
+                                                    .w(gpui::relative(fraction))
+                                                    .h(px(6.))
+                                                    .rounded_full()
+                                                    .bg(rgb(accent)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w(px(42.))
+                                            .text_xs()
+                                            .text_color(rgb(accent))
+                                            .child(format!(
+                                                "{:.0}%",
+                                                self.progress.clamp(0., 100.)
+                                            )),
+                                    );
+                                if self.busy {
+                                    if let Some(details) = self.progress_details() {
+                                        bar = bar.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(self.muted()))
+                                                .child(details),
+                                        );
+                                    }
+                                }
+                                bar
+                            }),
                     )
                     .child(if self.busy {
                         self.button("cancel", "Cancel", Action::Cancel, false, true, cx)

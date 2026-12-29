@@ -4,6 +4,10 @@ Changes to VSR Studio are listed by release. Windows installers and portable bui
 
 ## [Unreleased]
 
+- Sped up scene detection with NVIDIA GPU decoding and resizing, and added progress, percentage and time left to scene scans for long videos.
+
+- Replaced ffprobe with a built-in Rust media reader for MP4, MOV, MKV, WebM and AVI files. File details, durations, frame rates, frame counts, colour data and stream matching no longer need an external tool.
+
 ## [3.0.3]
 
 - Fixed scene scans failing when more than 200 scenes are detected by grouping closely spaced cuts into editable quality zones.

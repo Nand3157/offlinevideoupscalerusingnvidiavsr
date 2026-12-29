@@ -11,7 +11,7 @@ A native Rust and GPUI Windows desktop app for locally upscaling DRM-free videos
 - Scene detection, deinterlacing, denoising, debanding and quality metrics
 - Synchronized frame comparison, zoom and fullscreen
 - Video combining, presets, GPU telemetry and runtime checks
-- Optional NVEncC and FFmpeg/ffprobe downloads in the Windows installer
+- Optional NVEncC and FFmpeg downloads in the Windows installer
 
 Video processing stays local. Tool downloads require internet access. RTX VSR requires a supported NVIDIA GPU, driver and NVEncC build.
 

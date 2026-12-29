@@ -25,7 +25,7 @@ CloseApplications=yes
 
 [Tasks]
 Name: "nvenc"; Description: "Download NVEncC from the official rigaya release"
-Name: "ffmpeg"; Description: "Download FFmpeg and ffprobe"
+Name: "ffmpeg"; Description: "Download FFmpeg"
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 
 [Files]
