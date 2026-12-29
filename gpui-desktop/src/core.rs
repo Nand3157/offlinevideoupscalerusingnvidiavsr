@@ -90,6 +90,15 @@ pub struct SceneZone {
 }
 
 pub(crate) fn args(source: &str, target: &str, o: &Options) -> Result<Vec<String>> {
+    args_decode(source, target, o, false)
+}
+
+pub(crate) fn args_decode(
+    source: &str,
+    target: &str,
+    o: &Options,
+    hardware_decode: bool,
+) -> Result<Vec<String>> {
     if !(2..=16384).contains(&o.width)
         || !(2..=16384).contains(&o.height)
         || o.width % 2 != 0
@@ -132,7 +141,7 @@ pub(crate) fn args(source: &str, target: &str, o: &Options) -> Result<Vec<String
         resolution.push_str(",preserve_aspect_ratio=decrease");
     }
     let mut a = vec![
-        "--avsw".into(),
+        if hardware_decode { "--avhw" } else { "--avsw" }.into(),
         "-i".into(),
         source.into(),
         "--output-res".into(),

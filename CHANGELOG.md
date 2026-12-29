@@ -4,6 +4,10 @@ Changes to VSR Studio are listed by release. Windows installers and portable bui
 
 ## [Unreleased]
 
+- Exports try NVIDIA hardware decoding first and fall back to software decoding automatically.
+- Scene scans are cached per file and settings, so repeat scans of long videos and VSR benchmarks skip the scan.
+- Changed default export settings for faster encoding: preset P5, lookahead 8, and temporal AQ on. Every encoder option stays adjustable in Export settings.
+
 - Sped up scene detection with NVIDIA GPU decoding and resizing, and added progress, percentage and time left to scene scans for long videos.
 
 - Replaced ffprobe with a built-in Rust media reader for MP4, MOV, MKV, WebM and AVI files. File details, durations, frame rates, frame counts, colour data and stream matching no longer need an external tool.

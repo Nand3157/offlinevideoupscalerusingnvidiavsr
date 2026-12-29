@@ -97,13 +97,13 @@ pub fn default_options() -> Options {
         start: 0.0,
         length: 20.0,
         aspect: "fit".into(),
-        preset: "P6".into(),
+        preset: "P5".into(),
         rate_mode: "quality".into(),
         bitrate: 12000,
         multipass: "none".into(),
         aq: true,
-        temporal_aq: false,
-        lookahead: 16,
+        temporal_aq: true,
+        lookahead: 8,
         gop: 0,
         depth: 10,
         audio_bitrate: 192,
@@ -404,61 +404,81 @@ pub fn encode(
     ));
     let time_dir = tempfile::tempdir().map_err(err)?;
     let timecode = time_dir.path().join("frames.txt");
-    let mut args = core::args(&job.source, &temp.to_string_lossy(), &options)?;
-    args.extend(["--timecode".into(), timecode.to_string_lossy().into_owned()]);
     let total_frames = expected_frames(&job.info, &options);
-    let command = std::iter::once(tools.nvencc.clone())
-        .chain(args.clone())
-        .map(|s| core::quote(&s))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let _ = tx.send(Event::Log(format!("\n{command}\n")));
-    let mut child = quiet(&mut Command::new(&tools.nvencc))
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(err)?;
-    if let Some(s) = child.stdout.take() {
-        read_log(s, tx.clone());
-    }
-    if let Some(s) = child.stderr.take() {
-        read_log(s, tx.clone());
-    }
-    let started = std::time::Instant::now();
-    let mut last_update = started;
     let mut counter = TimecodeCounter::default();
-    let _ = tx.send(Event::EncodeProgress(EncodeProgress {
-        percent: None, frames: 0, fps: 0., eta: None, phase: "Starting encoder",
-    }));
-    let status = loop {
-        if cancel.load(Ordering::SeqCst) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_file(&temp);
-            return Err("Export cancelled.".into());
+    let mut finished = false;
+    // Try NVIDIA hardware decoding first, then retry once with software decoding.
+    for hardware in [true, false] {
+        let mut args = core::args_decode(&job.source, &temp.to_string_lossy(), &options, hardware)?;
+        args.extend(["--timecode".into(), timecode.to_string_lossy().into_owned()]);
+        let command = std::iter::once(tools.nvencc.clone())
+            .chain(args.clone())
+            .map(|s| core::quote(&s))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let _ = tx.send(Event::Log(format!("
+{command}
+")));
+        let mut child = quiet(&mut Command::new(&tools.nvencc))
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(err)?;
+        if let Some(s) = child.stdout.take() {
+            read_log(s, tx.clone());
         }
-        if let Some(s) = child.try_wait().map_err(err)? {
-            break s;
+        if let Some(s) = child.stderr.take() {
+            read_log(s, tx.clone());
         }
-        if last_update.elapsed() >= Duration::from_millis(500) {
-            counter.update(&timecode);
-            let elapsed = started.elapsed().as_secs_f64().max(0.001);
-            let fps = counter.frames as f64 / elapsed;
-            let percent = total_frames.filter(|_| counter.frames > 0)
-                .map(|n| (counter.frames as f64 * 100. / n as f64).min(99.));
-            let eta = total_frames.filter(|_| fps > 0.)
-                .map(|n| n.saturating_sub(counter.frames) as f64 / fps);
-            let _ = tx.send(Event::EncodeProgress(EncodeProgress {
-                percent, frames: counter.frames, fps, eta,
-                phase: if counter.frames == 0 { "Starting encoder" } else { "Encoding" },
-            }));
-            last_update = std::time::Instant::now();
+        let started = std::time::Instant::now();
+        let mut last_update = started;
+        counter = TimecodeCounter::default();
+        let _ = tx.send(Event::EncodeProgress(EncodeProgress {
+            percent: None, frames: 0, fps: 0., eta: None, phase: "Starting encoder",
+        }));
+        let status = loop {
+            if cancel.load(Ordering::SeqCst) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(&temp);
+                return Err("Export cancelled.".into());
+            }
+            if let Some(s) = child.try_wait().map_err(err)? {
+                break s;
+            }
+            if last_update.elapsed() >= Duration::from_millis(500) {
+                counter.update(&timecode);
+                let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                let fps = counter.frames as f64 / elapsed;
+                let percent = total_frames.filter(|_| counter.frames > 0)
+                    .map(|n| (counter.frames as f64 * 100. / n as f64).min(99.));
+                let eta = total_frames.filter(|_| fps > 0.)
+                    .map(|n| n.saturating_sub(counter.frames) as f64 / fps);
+                let _ = tx.send(Event::EncodeProgress(EncodeProgress {
+                    percent, frames: counter.frames, fps, eta,
+                    phase: if counter.frames == 0 { "Starting encoder" } else { "Encoding" },
+                }));
+                last_update = std::time::Instant::now();
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        if status.success() {
+            finished = true;
+            break;
         }
-        thread::sleep(Duration::from_millis(100));
-    };
-    if !status.success() {
         let _ = fs::remove_file(&temp);
+        // A decoder or startup failure happens right away; a late failure is not a decode problem.
+        if hardware && started.elapsed() < Duration::from_secs(10) && !cancel.load(Ordering::SeqCst) {
+            let _ = tx.send(Event::Log(
+                "Hardware decoding failed. Retrying with software decoding…
+".into(),
+            ));
+            continue;
+        }
+        break;
+    }
+    if !finished {
         return Err("NVEncC failed. Check the process log. For NGX errors, verify your RTX driver and NVEncC DLLs or try Lanczos.".into());
     }
     if let Err(e) = core::publish(&temp, &target) {
@@ -879,6 +899,54 @@ pub struct SceneScan {
     pub detected: usize,
 }
 
+#[derive(Serialize, Deserialize)]
+struct ScanCacheEntry {
+    key: String,
+    zones: Vec<core::SceneZone>,
+    detected: usize,
+}
+
+fn scan_key(source: &str, threshold: f64, quality: f64) -> Option<String> {
+    let meta = fs::metadata(source).ok()?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some(format!(
+        "{}|{}|{}|{}|{}",
+        source,
+        meta.len(),
+        modified,
+        threshold,
+        quality
+    ))
+}
+
+fn scan_cache_get(key: &str) -> Option<SceneScan> {
+    let entries: Vec<ScanCacheEntry> = read_json("scan-cache.json").unwrap_or_default();
+    entries.into_iter().find(|e| e.key == key).map(|e| SceneScan {
+        zones: e.zones,
+        detected: e.detected,
+    })
+}
+
+fn scan_cache_put(key: String, scan: &SceneScan) {
+    let mut entries: Vec<ScanCacheEntry> = read_json("scan-cache.json").unwrap_or_default();
+    entries.retain(|e| e.key != key);
+    entries.insert(
+        0,
+        ScanCacheEntry {
+            key,
+            zones: scan.zones.clone(),
+            detected: scan.detected,
+        },
+    );
+    entries.truncate(20);
+    let _ = write_json("scan-cache.json", &entries);
+}
+
 enum ScanOutcome {
     Done(String),
     Failed(String),
@@ -1006,6 +1074,12 @@ pub fn scenes(
     if !(1.0..=100.0).contains(&threshold) {
         return Err("Scene sensitivity must be between 1 and 100.".into());
     }
+    let key = scan_key(source, threshold, quality);
+    if let Some(key) = &key {
+        if let Some(scan) = scan_cache_get(key) {
+            return Ok(scan);
+        }
+    }
     let duration = media::probe_path(Path::new(source))?.duration;
     if !duration.is_finite() || duration <= 0. {
         return Err("Missing duration.".into());
@@ -1039,7 +1113,13 @@ pub fn scenes(
             tx,
             cancel,
         ) {
-            ScanOutcome::Done(log) => return scene_zones(&log, duration, quality),
+            ScanOutcome::Done(log) => {
+                let scan = scene_zones(&log, duration, quality)?;
+                if let Some(key) = &key {
+                    scan_cache_put(key.clone(), &scan);
+                }
+                return Ok(scan);
+            }
             ScanOutcome::Cancelled => return Err("Scan cancelled.".into()),
             ScanOutcome::Failed(e) => last_error = e,
         }
