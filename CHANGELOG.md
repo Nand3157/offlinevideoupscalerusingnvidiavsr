@@ -2,7 +2,7 @@
 
 Changes to VSR Studio are listed by release. Windows installers and portable builds are available on [GitHub Releases](https://github.com/Nand3157/offlinevideoupscalerusingnvidiavsr/releases).
 
-## [Unreleased]
+## [3.0.4]
 
 - Added an estimated export time for each queued video and the whole queue, based on earlier export speeds on this computer.
 - Added built-in content presets: Anime, Film, Old / DVD and Screen capture.
@@ -12,7 +12,6 @@ Changes to VSR Studio are listed by release. Windows installers and portable bui
 - Exports try NVIDIA hardware decoding first and fall back to software decoding automatically.
 - Scene scans are cached per file and settings, so repeat scans of long videos and VSR benchmarks skip the scan.
 - Changed default export settings for faster encoding: preset P5, lookahead 8, and temporal AQ on. Every encoder option stays adjustable in Export settings.
-
 - Sped up scene detection with NVIDIA GPU decoding and resizing, and added progress, percentage and time left to scene scans for long videos.
 
 - Replaced ffprobe with a built-in Rust media reader for MP4, MOV, MKV, WebM and AVI files. File details, durations, frame rates, frame counts, colour data and stream matching no longer need an external tool.
