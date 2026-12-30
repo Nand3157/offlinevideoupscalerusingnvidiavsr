@@ -2,6 +2,18 @@
 
 Changes to VSR Studio are listed by release. Windows installers and portable builds are available on [GitHub Releases](https://github.com/Nand3157/offlinevideoupscalerusingnvidiavsr/releases).
 
+## [3.0.5]
+
+- Rebuilt the interface for easier use: grouped sidebar, clear sections for export and quality settings, card rows and a status bar that only shows progress while a task runs.
+- Added a glass look with four themes: Midnight, Ember, Lagoon and Frost. Use the theme button in the header to switch.
+- Added smooth motion: page fade and slide, theme fade, queue card and status fade, compare frame fade, a pulsing busy dot and a smooth progress bar.
+- Replaced number steppers with sliders for VSR quality, strength, VBR quality, bitrate, lookahead, GOP, audio bitrate, denoise, debanding, scene threshold and preview range.
+- Fixed the export progress bar getting stuck at 99%. Export frame count, speed and time left now come from the NVEncC log.
+- Frame comparison now shows the full video length and has a position slider to jump to any frame.
+- Fixed the frame comparison layout so the Source and Output images sit side by side and stay aligned.
+- Hidden settings that do not apply to the current mode, for example bitrate fields in Quality VBR mode.
+- The header now shows the app version from the build.
+
 ## [3.0.4]
 
 - Added an estimated export time for each queued video and the whole queue, based on earlier export speeds on this computer.

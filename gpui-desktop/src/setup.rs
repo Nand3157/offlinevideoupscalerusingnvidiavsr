@@ -132,8 +132,12 @@ impl Render for Setup {
         };
         div()
             .size_full()
-            .bg(rgb(0x10171e))
-            .text_color(rgb(0xe7eef3))
+            .bg(gpui::linear_gradient(
+                135.,
+                gpui::linear_color_stop(gpui::rgba(0x0d1536ff), 0.),
+                gpui::linear_color_stop(gpui::rgba(0x07131fff), 1.),
+            ))
+            .text_color(rgb(0xf2f7ff))
             .flex()
             .flex_col()
             .gap_4()
@@ -142,7 +146,7 @@ impl Render for Setup {
             .child(
                 div()
                     .text_sm()
-                    .text_color(rgb(0xa3b5c2))
+                    .text_color(rgb(0xa9bbd8))
                     .child("Downloading and extracting the selected local tools."),
             )
             .child(div().text_sm().child(self.status.clone()))
@@ -151,19 +155,19 @@ impl Render for Setup {
                     .w_full()
                     .h(px(12.))
                     .rounded_full()
-                    .bg(rgb(0x263b44))
+                    .bg(gpui::rgba(0xffffff30))
                     .child(
                         div()
                             .h_full()
                             .rounded_full()
-                            .bg(rgb(0x87ddce))
+                            .bg(gpui::rgba(0x8be9dcff))
                             .w(gpui::relative(fraction as f32)),
                     ),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0xa3b5c2))
+                    .text_color(rgb(0xa9bbd8))
                     .child(if indeterminate {
                         "Working…".into()
                     } else {
@@ -175,8 +179,8 @@ impl Render for Setup {
                     .id("cancel-setup")
                     .px_4()
                     .py_2()
-                    .rounded_md()
-                    .bg(rgb(0x263b44))
+                    .rounded_lg()
+                    .bg(gpui::rgba(0xffffff30))
                     .cursor_pointer()
                     .child(label)
                     .on_click(cx.listener(|this, _, _, cx| {

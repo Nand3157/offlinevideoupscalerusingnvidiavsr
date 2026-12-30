@@ -2,6 +2,8 @@
 
 Native Windows desktop edition written in Rust with GPUI. The application renders its interface directly with GPUI and runs NVEncC and FFmpeg locally. File details, durations, frame rates and frame counts are read by a built-in Rust media reader.
 
+The interface uses a glass look with four themes: Midnight, Ember, Lagoon and Frost. Use the theme button in the header to switch between them.
+
 ## Install
 
 Download the GPUI setup or portable ZIP from [GitHub Releases](https://github.com/Nand3157/offlinevideoupscalerusingnvidiavsr/releases). Setup installs for the current user under Local AppData and offers optional NVEncC and FFmpeg downloads. An internet connection is needed for these downloads. The portable edition can download or locate the same tools from **Tools**.

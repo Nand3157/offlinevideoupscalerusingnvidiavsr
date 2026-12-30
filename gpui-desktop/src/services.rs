@@ -6,12 +6,12 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     env, fs,
-    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::Sender,
     },
     thread,
@@ -259,31 +259,74 @@ pub struct EncodeProgress {
     pub phase: &'static str,
 }
 
-#[derive(Default)]
-struct TimecodeCounter {
-    offset: u64,
-    frames: u64,
-    line_start: Option<u8>,
+/// Reads frame count, speed and time left from an NVEncC progress line such as
+/// `[100.0%] 41 frames: 13.65 fps, 18410 kbps, remain 0:00:03, GPU 71%, ...`.
+fn parse_encode_progress(line: &str) -> Option<(u64, f64, Option<f64>)> {
+    let (before, after) = line.split_once(" frames: ")?;
+    let frames = before
+        .rsplit(|c: char| !c.is_ascii_digit())
+        .next()
+        .and_then(|n| n.parse::<u64>().ok())?;
+    let fps = after
+        .split_whitespace()
+        .next()
+        .and_then(|n| n.parse::<f64>().ok())
+        .unwrap_or(0.);
+    let eta = after.split_once("remain ").and_then(|(_, rest)| {
+        let mut parts = rest.split(',').next()?.trim().split(':');
+        let h: f64 = parts.next()?.parse().ok()?;
+        let m: f64 = parts.next()?.parse().ok()?;
+        let s: f64 = parts.next()?.parse().ok()?;
+        Some(h * 3600. + m * 60. + s)
+    });
+    Some((frames, fps, eta))
 }
 
-impl TimecodeCounter {
-    fn update(&mut self, path: &Path) {
-        let Ok(mut file) = fs::File::open(path) else { return };
-        if file.seek(SeekFrom::Start(self.offset)).is_err() { return; }
-        let mut bytes = Vec::new();
-        if file.read_to_end(&mut bytes).is_err() { return; }
-        self.offset += bytes.len() as u64;
-        for byte in bytes {
-            if byte == b'\n' {
-                if self.line_start.is_some_and(|c| c.is_ascii_digit() || c == b'-') {
-                    self.frames += 1;
+fn read_encode_log<R: Read + Send + 'static>(
+    mut stream: R,
+    tx: Sender<Event>,
+    total_frames: Option<u64>,
+    frames_seen: Arc<AtomicU64>,
+) {
+    thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        let mut pending = String::new();
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let _ = tx.send(Event::Log(text.clone()));
+                    pending.push_str(&text);
+                    let mut rest = pending.as_str();
+                    while let Some(i) = rest.find(['\r', '\n']) {
+                        if let Some((frames, fps, eta)) = parse_encode_progress(&rest[..i]) {
+                            frames_seen.fetch_max(frames, Ordering::SeqCst);
+                            let percent = total_frames.filter(|_| frames > 0).map(|total| {
+                                (frames as f64 * 100. / total as f64).min(99.)
+                            });
+                            let _ = tx.send(Event::EncodeProgress(EncodeProgress {
+                                percent,
+                                frames,
+                                fps,
+                                eta,
+                                phase: "Encoding",
+                            }));
+                        }
+                        rest = &rest[i + 1..];
+                    }
+                    pending = rest.to_string();
+                    if pending.len() > 8192 {
+                        let mut cut = pending.len() - 4096;
+                        while !pending.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        pending.drain(..cut);
+                    }
                 }
-                self.line_start = None;
-            } else if self.line_start.is_none() && !byte.is_ascii_whitespace() {
-                self.line_start = Some(byte);
             }
         }
-    }
+    });
 }
 
 fn expected_frames(info: &SourceInfo, options: &Options) -> Option<u64> {
@@ -348,20 +391,6 @@ pub fn metadata(file: &str) -> Result<(String, SourceInfo)> {
         ),
         info_out,
     ))
-}
-fn read_log<R: Read + Send + 'static>(mut stream: R, tx: Sender<Event>) {
-    thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        loop {
-            match stream.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    let _ = tx.send(Event::Log(text));
-                }
-            }
-        }
-    });
 }
 pub fn encode(
     mut job: Job,
@@ -447,16 +476,13 @@ pub fn encode(
         uuid::Uuid::new_v4(),
         target.extension().unwrap().to_string_lossy()
     ));
-    let time_dir = tempfile::tempdir().map_err(err)?;
-    let timecode = time_dir.path().join("frames.txt");
     let encode_started = std::time::Instant::now();
     let total_frames = expected_frames(&job.info, &options);
-    let mut counter = TimecodeCounter::default();
+    let frames_seen = Arc::new(AtomicU64::new(0));
     let mut finished = false;
     // Try NVIDIA hardware decoding first, then retry once with software decoding.
     for hardware in [true, false] {
-        let mut args = core::args_decode(&job.source, &temp.to_string_lossy(), &options, hardware)?;
-        args.extend(["--timecode".into(), timecode.to_string_lossy().into_owned()]);
+        let args = core::args_decode(&job.source, &temp.to_string_lossy(), &options, hardware)?;
         let command = std::iter::once(tools.nvencc.clone())
             .chain(args.clone())
             .map(|s| core::quote(&s))
@@ -471,15 +497,14 @@ pub fn encode(
             .stderr(Stdio::piped())
             .spawn()
             .map_err(err)?;
+        frames_seen.store(0, Ordering::SeqCst);
         if let Some(s) = child.stdout.take() {
-            read_log(s, tx.clone());
+            read_encode_log(s, tx.clone(), total_frames, frames_seen.clone());
         }
         if let Some(s) = child.stderr.take() {
-            read_log(s, tx.clone());
+            read_encode_log(s, tx.clone(), total_frames, frames_seen.clone());
         }
         let started = std::time::Instant::now();
-        let mut last_update = started;
-        counter = TimecodeCounter::default();
         let _ = tx.send(Event::EncodeProgress(EncodeProgress {
             percent: None, frames: 0, fps: 0., eta: None, phase: "Starting encoder",
         }));
@@ -492,20 +517,6 @@ pub fn encode(
             }
             if let Some(s) = child.try_wait().map_err(err)? {
                 break s;
-            }
-            if last_update.elapsed() >= Duration::from_millis(500) {
-                counter.update(&timecode);
-                let elapsed = started.elapsed().as_secs_f64().max(0.001);
-                let fps = counter.frames as f64 / elapsed;
-                let percent = total_frames.filter(|_| counter.frames > 0)
-                    .map(|n| (counter.frames as f64 * 100. / n as f64).min(99.));
-                let eta = total_frames.filter(|_| fps > 0.)
-                    .map(|n| n.saturating_sub(counter.frames) as f64 / fps);
-                let _ = tx.send(Event::EncodeProgress(EncodeProgress {
-                    percent, frames: counter.frames, fps, eta,
-                    phase: if counter.frames == 0 { "Starting encoder" } else { "Encoding" },
-                }));
-                last_update = std::time::Instant::now();
             }
             thread::sleep(Duration::from_millis(100));
         };
@@ -531,10 +542,14 @@ pub fn encode(
         let _ = fs::remove_file(&temp);
         return Err(e);
     }
+    let encoded_frames = {
+        let seen = frames_seen.load(Ordering::SeqCst);
+        if seen > 0 { seen } else { total_frames.unwrap_or(0) }
+    };
     if !preview {
         let elapsed = encode_started.elapsed().as_secs_f64();
-        if elapsed > 0.5 && counter.frames > 0 {
-            let fps = counter.frames as f64 / elapsed;
+        if elapsed > 0.5 && encoded_frames > 0 {
+            let fps = encoded_frames as f64 / elapsed;
             let mut speeds: HashMap<String, f64> = read_json("gpui-speed.json").unwrap_or_default();
             let key = encode_key(&options);
             let blended = match speeds.get(&key) {
@@ -552,7 +567,7 @@ pub fn encode(
         }
     }
     let _ = tx.send(Event::EncodeProgress(EncodeProgress {
-        percent: Some(100.), frames: total_frames.unwrap_or(counter.frames), fps: 0., eta: Some(0.),
+        percent: Some(100.), frames: encoded_frames, fps: 0., eta: Some(0.),
         phase: "Finalizing",
     }));
     job.status = if preview {
@@ -1271,6 +1286,19 @@ mod scene_tests {
         assert_eq!(scan.detected, 3);
         assert_eq!(scan.zones.len(), 3);
         assert_eq!(scan.zones[1].start, 2.);
+    }
+
+    #[test]
+    fn parses_nvencc_progress_lines() {
+        use super::parse_encode_progress;
+        let line = "[100.0%] 41 frames: 13.65 fps, 18410 kbps, remain 0:01:05, GPU 71%, VE 99%, est out size 3.0MB";
+        assert_eq!(parse_encode_progress(line), Some((41, 13.65, Some(65.))));
+        assert_eq!(
+            parse_encode_progress("[ 50.0%] 124 frames: 26.81 fps, 19540 kbps, remain 0:00:00, GPU 72%"),
+            Some((124, 26.81, Some(0.)))
+        );
+        assert_eq!(parse_encode_progress("encoded 150 frames, 26.79 fps, 19407.89 kbps"), None);
+        assert_eq!(parse_encode_progress("Output Info   HEVC main10"), None);
     }
 }
 pub fn preflight(tools: &Tools) -> String {
